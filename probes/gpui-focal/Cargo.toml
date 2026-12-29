@@ -1,0 +1,13 @@
+[package]
+name = "gpui-focal-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui-kit = "=1.1.0"
+log = "0.4"
+
+[profile.dev]
+debug = 0
+incremental = false
