@@ -6,18 +6,18 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
-import zlib
 
 if __package__:
+    from . import sing_box
     from .bundle_linux import sha256, verify_runtime
     from .package import LINUX_GLIBC, check_linux_binaries
 else:
+    import sing_box
     from bundle_linux import sha256, verify_runtime
     from package import LINUX_GLIBC, check_linux_binaries
 
@@ -65,7 +65,7 @@ def unpack(name, folder, windows):
         target.parent.mkdir(parents=True, exist_ok=True)
         with stream, target.open("xb") as out:
             shutil.copyfileobj(stream, out)
-        target.chmod(0o755 if str(rel) in ("xray", "raykoi") else 0o644)
+        target.chmod(0o755 if str(rel) in ("xray", "sing-box", "raykoi") else 0o644)
 
     if windows:
         with zipfile.ZipFile(DIST / (name + ".zip")) as archive:
@@ -84,79 +84,14 @@ def unpack(name, folder, windows):
                     raise ValueError(f"Unexpected archive member: {item.name}")
                 copy(item.name, archive.extractfile(item))
     ext = ".exe" if windows else ""
-    for binary in ("raykoi" + ext, "xray" + ext):
-        if Path(binary) not in files or not (folder / binary).stat().st_size:
-            raise ValueError(f"Missing binary: {binary}")
+    for entry in ("raykoi" + ext, "xray" + ext, "sing-box" + ext, sing_box.LICENSE,
+                  "geoip.dat", "geosite.dat", "geoip-cn.json", "geosite-cn.json"):
+        if Path(entry) not in files or not (folder / entry).stat().st_size:
+            raise ValueError(f"Missing or empty payload file: {entry}")
+    sing_box.verify("windows" if windows else "linux", folder)
     if (folder / "LICENSE").read_text(encoding="utf-8") != (ROOT / "LICENSE").read_text(encoding="utf-8"):
         raise ValueError("RayKoi license does not match the source tree")
     return sorted(files)
-
-
-# The tray mark from src/tray.rs, antialiased for launcher icons.
-def koi(x, y):
-    u, v = 0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y
-    eye = (u - 6) ** 2 + (v + 1) ** 2 < 1.4 ** 2
-    body = ((u - 2) / 9.5) ** 2 + (v / 5.8) ** 2 <= 1
-    tail = -12 <= u <= -5 and -1.6 * (u + 9) < abs(v) < -0.8 * u - 3.6
-    fin = ((u + 2) / 2.4) ** 2 + ((v + 5) / 2.5) ** 2 <= 1
-    return (body or tail or fin) and not eye
-
-
-def pixels(side):
-    rows = []
-    for y in range(side):
-        row = bytearray()
-        for x in range(side):
-            cover = white = 0
-            for j in range(4):
-                v = (y + (j + 0.5) / 4) * 32 / side
-                for i in range(4):
-                    u = (x + (i + 0.5) / 4) * 32 / side
-                    dx = abs(2 * u - 32)
-                    dy = abs(2 * v - 32)
-                    if max(dx - 14, 0) ** 2 + max(dy - 14, 0) ** 2 <= 17 ** 2:
-                        cover += 1
-                        white += koi(u - 16, v - 16)
-            for color in (0, 144, 119):
-                row.append(color + (255 - color) * white // max(1, cover))
-            row.append(round(255 * cover / 16))
-        rows.append(bytes(row))
-    return rows
-
-
-def png(side):
-    def chunk(kind, data):
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", zlib.crc32(kind + data)))
-
-    header = struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)
-    raw = b"".join(b"\0" + row for row in pixels(side))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
-
-
-def ico():
-    # Classic uncompressed BGRA icons work even in Focal's NSIS compiler.
-    sizes = [16, 32, 48, 64]
-    header = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
-    body = bytearray()
-    for side in sizes:
-        image = bytearray(struct.pack("<IiiHHIIiiII", 40, side, 2 * side, 1, 32,
-                                      0, 4 * side * side, 0, 0, 0, 0))
-        mask = bytearray()
-        for row in reversed(pixels(side)):
-            bits = bytearray(4 * ((side + 31) // 32))
-            for x in range(side):
-                r, g, b, a = row[4 * x:4 * x + 4]
-                image.extend((b, g, r, a))
-                if not a:
-                    bits[x // 8] |= 128 >> (x % 8)
-            mask.extend(bits)
-        image.extend(mask)
-        header.extend(struct.pack("<BBBBHHII", side, side, 0, 0, 1, 32,
-                                  len(image), 6 + 16 * len(sizes) + len(body)))
-        body.extend(image)
-    return header + body
 
 
 def linux(work, version, *, deb, appimage):
@@ -165,12 +100,12 @@ def linux(work, version, *, deb, appimage):
     payload = root / "usr/lib/raykoi"
     unpack(name, payload, False)
     libraries = verify_runtime(payload / "runtime")
-    check_linux_binaries(payload / "raykoi", payload / "xray", *libraries)
+    check_linux_binaries(payload / "raykoi", payload / "xray", payload / "sing-box", *libraries)
     (root / "usr/bin").mkdir(parents=True)
     (root / "usr/bin/raykoi").symlink_to("../lib/raykoi/raykoi")
     write(root / "usr/share/applications/raykoi.desktop", DESKTOP)
     icon = "usr/share/icons/hicolor/256x256/apps/raykoi.png"
-    write(root / icon, png(256))
+    write(root / icon, (ROOT / "assets/raykoi-256.png").read_bytes())
     for folder in root.rglob("*"):
         if not folder.is_symlink() and folder.is_dir():
             folder.chmod(0o755)
@@ -203,7 +138,7 @@ Depends: libc6 (>= {libc}), libgcc-s1, libstdc++6, libxcb1, libxkbcommon-x11-0, 
 Recommends: libglib2.0-bin, gsettings-desktop-schemas, dconf-gsettings-backend | gsettings-backend, fonts-noto-cjk, libvulkan1, xdg-desktop-portal, pkexec | policykit-1
 Suggests: libkf6config-bin | libkf5config-bin
 Description: RayKoi desktop proxy client
- Rust and GPUI desktop application with Xray and a private Vulkan software renderer.
+ Rust and GPUI desktop application with Xray, sing-box and a private Vulkan software renderer.
 """)
     (root / "DEBIAN").chmod(0o755)
     # Both control and data archives must be readable by Ubuntu 20.04's dpkg.
@@ -214,7 +149,7 @@ Description: RayKoi desktop proxy client
 
 
 def build_appimage(root, icon, app):
-    # AppRun resolves to the real executable so Xray and its data files are
+    # AppRun resolves to the real executable so both cores and their data files are
     # siblings of current_exe(). APPIMAGE stays available to login launch.
     (root / "AppRun").symlink_to("usr/lib/raykoi/raykoi")
     (root / "raykoi.desktop").symlink_to("usr/share/applications/raykoi.desktop")
@@ -238,7 +173,7 @@ def windows(work, version):
     files = unpack(name, payload, True)
     if any(str(p).casefold() in ("uninstall.exe", "raykoi.ico") for p in files):
         raise ValueError("Archive contains installer-reserved file names")
-    write(payload / "raykoi.ico", ico())
+    write(payload / "raykoi.ico", (ROOT / "assets/raykoi.ico").read_bytes())
     files.append(Path("raykoi.ico"))
     install, remove = [], []
     dirs = set()

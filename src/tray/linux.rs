@@ -49,10 +49,9 @@ struct Item {
 }
 
 impl Item {
-    fn entry(action: Action, label: &str, enabled: bool) -> MenuItem<Self> {
+    fn entry(action: Action, label: &str) -> MenuItem<Self> {
         StandardItem {
             label: label.to_owned(),
-            enabled,
             activate: Box::new(move |item: &mut Self| {
                 let _ = item.events.try_send(action);
             }),
@@ -84,21 +83,11 @@ impl ksni::Tray for Item {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let [show, quit] = super::menu_labels();
         vec![
-            Self::entry(Action::Show, super::tr("打开 RayKoi", "Show RayKoi"), true),
+            Self::entry(Action::Show, show),
             MenuItem::Separator,
-            Self::entry(
-                Action::Start,
-                super::tr("启动代理", "Start proxy"),
-                !self.running,
-            ),
-            Self::entry(
-                Action::Stop,
-                super::tr("停止代理", "Stop proxy"),
-                self.running,
-            ),
-            MenuItem::Separator,
-            Self::entry(Action::Quit, super::tr("退出 RayKoi", "Quit RayKoi"), true),
+            Self::entry(Action::Quit, quit),
         ]
     }
 
@@ -131,20 +120,14 @@ mod tests {
         assert_eq!(idle_icon[0].data.len(), SIDE * SIDE * 4);
         for running in [false, true] {
             item.running = running;
-            for (index, command, enabled) in [
-                (0, Action::Show, true),
-                (2, Action::Start, !running),
-                (3, Action::Stop, running),
-                (5, Action::Quit, true),
-            ] {
+            assert_eq!(item.menu().len(), 3);
+            for (index, command) in [(0, Action::Show), (2, Action::Quit)] {
                 let MenuItem::Standard(entry) = &item.menu()[index] else {
                     panic!("expected a tray command");
                 };
-                assert_eq!(entry.enabled, enabled);
-                if enabled {
-                    (entry.activate)(&mut item);
-                    assert_eq!(rx.try_recv(), Ok(command));
-                }
+                assert!(entry.enabled);
+                (entry.activate)(&mut item);
+                assert_eq!(rx.try_recv(), Ok(command));
             }
         }
         assert_ne!(idle_icon[0].data, item.icon_pixmap()[0].data);

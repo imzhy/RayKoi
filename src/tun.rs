@@ -1,7 +1,7 @@
-//! One user-authorized, short-lived helper owns the TUN adapter and Xray.
+//! One user-authorized, short-lived helper owns the TUN adapter and selected core.
 //! No system proxy, DNS or persistent routes are changed by the GUI.
 //! The helper accepts a bounded typed request, never an executable, a path,
-//! a command line, or a raw Xray configuration.
+//! a command line, or a raw core configuration.
 
 #[cfg(target_os = "linux")]
 #[path = "tun/linux.rs"]
@@ -10,7 +10,11 @@ mod platform;
 #[path = "tun/windows.rs"]
 mod platform;
 
-use crate::{Ports, engine::Engine, routing::Rules};
+use crate::{
+    Ports,
+    engine::{Core, Engine},
+    routing::Rules,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,6 +96,10 @@ impl Request {
             http: self.http,
         };
         let mut config = self.rules.config(ports, &self.link)?;
+        if Core::from_config(&config) == Core::SingBox {
+            crate::routing::append_sing_box_tun(&mut config, name, routes())?;
+            return Ok(config);
+        }
         config["inbounds"]
             .as_array_mut()
             .context("缺少入站配置")?
@@ -195,7 +203,7 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
-        // The same EOF occurs if the GUI crashes. Wait for Xray to release
+        // The same EOF occurs if the GUI crashes. Wait for the core to release
         // sockets and routes before letting another connection start.
         if self.control.take().is_some() {
             self.process.wait();
@@ -237,15 +245,16 @@ fn serve(mut channel: Channel) -> Result<()> {
     let request = read_request(&mut channel.input)?;
     let name = adapter(std::process::id());
     let config = request.config(&name)?;
+    let core = Core::from_config(&config);
     let temp = platform::staging_dir()?;
-    if let Err(error) = stage(temp.path(), request.rules.needs_geo()) {
+    if let Err(error) = stage(temp.path(), core, request.rules.needs_geo()) {
         channel.output.write_all(&0u32.to_le_bytes())?;
         channel.output.flush()?;
         return Err(error);
     }
     platform::prepare(&name)?;
     let mut engine = Engine::start(
-        &temp.path().join(CORE),
+        &temp.path().join(core.file()),
         &config,
         request.socks,
         request.http,
@@ -274,8 +283,7 @@ fn serve(mut channel: Channel) -> Result<()> {
         }
         Ok(())
     })();
-    // Give Xray its normal Close() path for route/interface cleanup. Engine
-    // also enforces a hard stop if Xray becomes unresponsive.
+    // Allow normal route/interface cleanup before enforcing a hard stop.
     if engine.poll().is_ok() {
         platform::interrupt(engine.pid());
         let end = Instant::now() + Duration::from_secs(3);
@@ -287,15 +295,10 @@ fn serve(mut channel: Channel) -> Result<()> {
     result
 }
 
-#[cfg(windows)]
-const CORE: &str = "xray.exe";
-#[cfg(target_os = "linux")]
-const CORE: &str = "xray";
-
-// Never elevate XRAY_PATH or execute in the user-writable package directory.
+// Never elevate a user-selected executable or run in the package directory.
 // Copy only pinned content into a fresh protected directory. Hash the actual
 // bytes written, avoiding any check-then-reopen race against package changes.
-fn stage(dir: &Path, geo: bool) -> Result<()> {
+fn stage(dir: &Path, core: Core, geo: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let copy = |name: &str, hash: &str| -> Result<()> {
         let mut options = fs::OpenOptions::new();
@@ -329,34 +332,40 @@ fn stage(dir: &Path, geo: bool) -> Result<()> {
         Ok(())
     };
     #[cfg(target_os = "linux")]
+    let hash = match core {
+        Core::Xray => "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd",
+        Core::SingBox => "e65b2468a3da341e2e12f0497014d3ce8456d512483f512f4e629721e61ebe0c",
+    };
+    #[cfg(windows)]
+    let hash = match core {
+        Core::Xray => "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb",
+        Core::SingBox => "a6537f3611a5b3859569d4669cc25668d6989d90b2345782e8b94754a7fd168c",
+    };
+    copy(core.file(), hash)?;
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        copy(
-            CORE,
-            "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd",
-        )?;
-        fs::set_permissions(dir.join(CORE), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(dir.join(core.file()), fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    {
-        copy(
-            CORE,
-            "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb",
-        )?;
-        copy(
-            "wintun.dll",
-            "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
-        )?;
-    }
+    copy(
+        "wintun.dll",
+        "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    )?;
     if geo {
-        copy(
-            "geoip.dat",
-            "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
-        )?;
-        copy(
-            "geosite.dat",
-            "e67c75a7b9679e34f46bc0818d2549c573a9ce5a3190982f61590b2957f559ad",
-        )?;
+        let hashes = match core {
+            Core::Xray => [
+                "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
+                "e67c75a7b9679e34f46bc0818d2549c573a9ce5a3190982f61590b2957f559ad",
+            ],
+            Core::SingBox => [
+                "e434d61ada5631e759af206fb0c779257b14fe11ec89060bb409feb737905942",
+                "18c5125abc483f6515e614ae3ad0b466f84b2625883dde60e76dbab04574d897",
+            ],
+        };
+        for (file, hash) in core.geo_files().into_iter().zip(hashes) {
+            copy(file, hash)?;
+        }
     }
     Ok(())
 }
@@ -446,6 +455,24 @@ mod tests {
             b"",
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         ));
+    }
+
+    #[test]
+    fn tuic_tunnel_uses_sing_box_and_direct_mode_uses_xray() {
+        let mut req = request();
+        req.link = "tuic://00112233-4455-4677-8899-aabbccddeeff:demo@host.invalid:443".into();
+        let config = req.config("raykoi123").unwrap();
+        assert_eq!(Core::from_config(&config), Core::SingBox);
+        let tun = &config["inbounds"][2];
+        assert_eq!(tun["type"], "tun");
+        assert_eq!(tun["interface_name"], "raykoi123");
+        assert_eq!(tun["route_address"], json!(routes()));
+        assert_eq!(tun["dns_mode"], "disabled");
+        assert_eq!(config["route"]["auto_detect_interface"], true);
+        req.rules.mode = crate::routing::Mode::Direct;
+        let direct = req.config("raykoi123").unwrap();
+        assert_eq!(Core::from_config(&direct), Core::Xray);
+        assert!(!direct.to_string().contains("demo"));
     }
 
     #[test]

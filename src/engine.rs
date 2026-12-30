@@ -1,4 +1,4 @@
-//! Own exactly one Xray process. The configuration only travels over its stdin.
+//! A session owns one core. Neither credentials nor configuration go in argv.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -15,22 +15,73 @@ use std::{
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Use the explicitly selected file or the bundled executable. Do not search PATH.
-pub fn resolve() -> Result<PathBuf> {
-    let path = match env::var_os("XRAY_PATH") {
-        Some(path) => PathBuf::from(path),
-        None => env::current_exe()
-            .context("无法确定客户端所在目录")?
-            .with_file_name(if cfg!(windows) { "xray.exe" } else { "xray" }),
-    };
-    ensure!(
-        path.is_file(),
-        "找不到 Xray，请将内核放在客户端同目录，或用 XRAY_PATH 指定可执行文件"
-    );
-    path.canonicalize().context("无法定位 Xray 可执行文件")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Core {
+    Xray,
+    SingBox,
+}
+
+impl Core {
+    // Only inspect a configuration generated here. The node builder selects
+    // the dialect; a subscription can never specify an executable or command.
+    pub fn from_config(config: &Value) -> Self {
+        if config["outbounds"][0]["type"].is_string() {
+            Self::SingBox
+        } else {
+            Self::Xray
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn for_node(node: &crate::node::Node) -> Self {
+        if node.uses_sing_box() {
+            Self::SingBox
+        } else {
+            Self::Xray
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Xray => "Xray",
+            Self::SingBox => "sing-box",
+        }
+    }
+
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Xray if cfg!(windows) => "xray.exe",
+            Self::Xray => "xray",
+            Self::SingBox if cfg!(windows) => "sing-box.exe",
+            Self::SingBox => "sing-box",
+        }
+    }
+
+    /// Ordinary launches only. TUN stages a pinned binary instead.
+    pub fn resolve(self) -> Result<PathBuf> {
+        let key = match self {
+            Self::Xray => "XRAY_PATH",
+            Self::SingBox => "SING_BOX_PATH",
+        };
+        let path = match env::var_os(key) {
+            Some(path) => PathBuf::from(path),
+            None => env::current_exe()
+                .context("无法确定客户端所在目录")?
+                .with_file_name(self.file()),
+        };
+        ensure!(
+            path.is_file(),
+            "找不到 {}，请将 {} 放在客户端同目录，或用 {key} 指定可执行文件",
+            self.name(),
+            self.file()
+        );
+        path.canonicalize()
+            .with_context(|| format!("无法定位 {} 可执行文件", self.name()))
+    }
 }
 
 pub struct Engine {
+    core: Core,
     child: Child,
     _guard: crate::lifetime::Guard,
 }
@@ -47,14 +98,27 @@ impl Engine {
         let reserve = |addr: SocketAddr| {
             TcpListener::bind(addr).with_context(|| format!("无法监听 {addr}，端口可能已被占用"))
         };
-        let reservations = [reserve(ports[0])?, reserve(ports[1])?];
-        let data = serde_json::to_vec(config).context("生成 Xray 配置失败")?;
+        Self::start_reserved(binary, config, [reserve(ports[0])?, reserve(ports[1])?])
+    }
 
-        let binary = binary.canonicalize().context("无法定位 Xray 可执行文件")?;
+    /// Keep the original sockets open through spawn. Rebinding ephemeral
+    /// ports can race another worker's fork before its exec closes the sockets.
+    pub(crate) fn start_reserved(
+        binary: &Path,
+        config: &Value,
+        reservations: [TcpListener; 2],
+    ) -> Result<Self> {
+        let ports = [reservations[0].local_addr()?, reservations[1].local_addr()?];
+        let core = Core::from_config(config);
+        let data = serde_json::to_vec(config).context("生成内核配置失败")?;
+
+        let binary = binary.canonicalize().context("无法定位内核可执行文件")?;
         let assets = binary.parent().context("无法确定内核目录")?;
-        let is_tun = config["inbounds"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|i| i["protocol"] == "tun"));
+        let is_tun = config["inbounds"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|i| i["protocol"] == "tun" || i["type"] == "tun")
+        });
         let mut command = Command::new(&binary);
         if is_tun {
             command.env_clear().current_dir(assets);
@@ -72,16 +136,24 @@ impl Engine {
                 command.env("SystemRoot", std::ffi::OsString::from_wide(&buf[..n]));
             }
         }
+        match core {
+            Core::Xray => {
+                command
+                    .args(["run", "-format", "json", "-c", "stdin:"])
+                    .env_remove("xray.location.asset")
+                    .env("XRAY_LOCATION_ASSET", assets)
+                    // Xray otherwise merges files from this directory even with -c.
+                    .env_remove("xray.location.confdir")
+                    .env_remove("XRAY_LOCATION_CONFDIR");
+            }
+            Core::SingBox => {
+                // Resolve only the local rule sets shipped alongside this core.
+                command.current_dir(assets).args(["run", "-c", "stdin"]);
+            }
+        }
         command
-            .env_remove("xray.location.asset")
-            .env("XRAY_LOCATION_ASSET", assets);
-        command
-            .args(["run", "-format", "json", "-c", "stdin:"])
-            // Xray otherwise merges files from this directory even with -c.
-            .env_remove("xray.location.confdir")
-            .env_remove("XRAY_LOCATION_CONFDIR")
             .stdin(Stdio::piped())
-            // Xray errors can include the original configuration or a UUID.
+            // Core logs can contain credentials or the original configuration.
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -96,9 +168,15 @@ impl Engine {
         }
 
         crate::lifetime::prepare(&mut command);
+        // On Linux a concurrent child would briefly inherit the listeners
+        // until exec. Only serialize fork and handoff, never core readiness.
+        #[cfg(target_os = "linux")]
+        static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        #[cfg(target_os = "linux")]
+        let spawning = SPAWN.lock().unwrap_or_else(|err| err.into_inner());
         let mut child = command
             .spawn()
-            .context("无法启动 Xray，请检查文件权限和系统架构")?;
+            .with_context(|| format!("无法启动 {}，请检查文件权限和系统架构", core.name()))?;
         let guard = match crate::lifetime::guard(&child) {
             Ok(guard) => guard,
             Err(err) => {
@@ -108,30 +186,36 @@ impl Engine {
             }
         };
         let mut engine = Self {
+            core,
             child,
             _guard: guard,
         };
-        let mut stdin = engine
-            .child
-            .stdin
-            .take()
-            .context("无法打开 Xray 输入管道")?;
+        let mut stdin = engine.child.stdin.take().context("无法打开内核输入管道")?;
         drop(reservations);
+        #[cfg(target_os = "linux")]
+        drop(spawning);
         // A stalled executable must not block the startup deadline in write_all.
-        // Dropping stdin after the write sends the EOF Xray expects.
+        // Both cores read their configuration through EOF.
         let writer = thread::Builder::new()
-            .name("xray-config".into())
+            .name("core-config".into())
             .spawn(move || stdin.write_all(&data))
-            .context("无法创建 Xray 配置写入线程")?;
-        let deadline = Instant::now() + START_TIMEOUT;
+            .context("无法创建内核配置写入线程")?;
+        // The local sing-box rules contain over 100k domains. Allow time to
+        // index them on slower machines, within the helper's 30s handshake.
+        let timeout = if core == Core::SingBox && config["route"]["rule_set"].is_array() {
+            Duration::from_secs(20)
+        } else {
+            START_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
         while !writer.is_finished() {
             engine.check_startup(deadline)?;
             thread::sleep(CHECK_INTERVAL);
         }
         writer
             .join()
-            .map_err(|_| anyhow::anyhow!("Xray 配置写入线程异常"))?
-            .context("无法向 Xray 发送配置")?;
+            .map_err(|_| anyhow::anyhow!("内核配置写入线程异常"))?
+            .context("无法向内核发送配置")?;
 
         loop {
             engine.check_startup(deadline)?;
@@ -148,7 +232,11 @@ impl Engine {
 
     fn check_startup(&mut self, deadline: Instant) -> Result<()> {
         self.poll()?;
-        ensure!(Instant::now() < deadline, "Xray 启动超时，本地代理未就绪");
+        ensure!(
+            Instant::now() < deadline,
+            "{} 启动超时，本地代理未就绪",
+            self.core.name()
+        );
         Ok(())
     }
 
@@ -157,11 +245,11 @@ impl Engine {
     }
 
     pub fn poll(&mut self) -> Result<()> {
-        if let Some(status) = self.child.try_wait().context("无法查询 Xray 状态")? {
-            if status.code() == Some(23) {
+        if let Some(status) = self.child.try_wait().context("无法查询内核状态")? {
+            if self.core == Core::Xray && status.code() == Some(23) {
                 bail!("Xray 拒绝了配置，请检查节点参数和内核版本");
             }
-            bail!("Xray 意外退出（{status}）");
+            bail!("{} 意外退出（{status}）", self.core.name());
         }
         Ok(())
     }

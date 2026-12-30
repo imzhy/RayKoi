@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import urllib.request
 import concurrent.futures
+from singbox_geo import generate
 
 ROOT = Path(__file__).resolve().parents[1] / ".runtime" / "assets"
 RULES = "Loyalsoldier/v2ray-rules-dat"
@@ -37,3 +38,4 @@ if __name__ == "__main__":
     ROOT.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(fetch, ASSETS))
+    generate(ROOT)

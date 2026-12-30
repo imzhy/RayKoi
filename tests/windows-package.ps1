@@ -11,9 +11,9 @@ $ErrorActionPreference = 'Stop'
 $binary = (Get-Item -LiteralPath $Client).FullName
 if ([IO.Path]::GetFileName($binary) -ne 'raykoi.exe') { throw 'Expected raykoi.exe' }
 $root = Split-Path -Parent $binary
-$pending = @('raykoi.exe','xray.exe','wintun.dll','geoip.dat','geosite.dat')
+$pending = @('raykoi.exe','xray.exe','sing-box.exe','wintun.dll','geoip.dat','geosite.dat','geoip-cn.json','geosite-cn.json')
 foreach ($line in Get-Content -LiteralPath $Manifest) {
-    if ($line -notmatch '^([a-f0-9]{64})  ([a-z0-9.]+)$' -or $pending -notcontains $Matches[2]) {
+    if ($line -notmatch '^([a-f0-9]{64})  ([a-z0-9.-]+)$' -or $pending -notcontains $Matches[2]) {
         throw 'Unexpected filename or duplicate entry in the payload manifest'
     }
     $expected, $name = $Matches[1], $Matches[2]
@@ -23,6 +23,11 @@ foreach ($line in Get-Content -LiteralPath $Manifest) {
     Write-Output "$actual  $name"
 }
 if ($pending.Count) { throw 'Incomplete payload manifest' }
+if (-not (Test-Path -LiteralPath (Join-Path $root 'LICENSE-sing-box.txt') -PathType Leaf)) {
+    throw 'Missing sing-box license'
+}
+& (Join-Path $root 'sing-box.exe') version
+if ($LASTEXITCODE -ne 0) { throw 'Failed to run sing-box' }
 Write-Output "PowerShell $($PSVersionTable.PSVersion)"
 $automatic = if ($RequireHardware) { 'hardware' } else { 'auto' }
 foreach ($renderer in @($automatic, 'software', 'fallback')) {

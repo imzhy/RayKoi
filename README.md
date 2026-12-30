@@ -1,8 +1,9 @@
 # RayKoi
 
-RayKoi 是面向 Windows 和 Linux 的开源 [Xray-core](https://github.com/XTLS/Xray-core) 桌面客户端，使用 Rust 和 GPUI Kit 开发，提供简体中文和英文界面。
+RayKoi 是面向 Windows 和 Linux 的开源双内核桌面客户端，集成 [Xray-core](https://github.com/XTLS/Xray-core) 和 [sing-box](https://github.com/SagerNet/sing-box)，使用 Rust 和 GPUI Kit 开发。界面默认跟随系统，支持简体中文、英语、日语和韩语。可在设置页切换语言，或直接编辑 [settings.json](docs/usage.md#编辑配置文件)。
 
-- 从剪贴板、二维码或订阅导入 VLESS、VMess、Trojan 和 Shadowsocks 节点，支持分组、测速和切换。
+- 从剪贴板、二维码或订阅导入 VLESS、VMess、Trojan、Shadowsocks、TUIC v5 和 Hysteria2 节点，支持分组、测速和切换。
+- 根据节点自动选择内核。两者都支持的协议优先使用 Xray，包括 Hysteria2。TUIC 使用 sing-box。
 - 提供本地 SOCKS5、HTTP 代理，可选系统代理和 TUN 模式。
 - 按域名、IP 或网段分流，可单独指定直连域名使用的 DNS。
 - 在本机管理节点和流量记录，支持导出加密备份。
@@ -38,13 +39,13 @@ cd RayKoi-0.4.0-linux-x64
 ./raykoi
 ```
 
-如提供 AppImage，先执行 `chmod +x RayKoi-0.4.0-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、分流数据和运行库。
+如提供 AppImage，先执行 `chmod +x RayKoi-0.4.0-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、sing-box、分流数据和运行库。
 
 ## 第一次连接
 
 1. 在 **节点** 页按 **Ctrl+V** 粘贴分享链接，或在 **订阅** 页添加 HTTPS 订阅。RayKoi 不提供节点或订阅服务。
-2. 选择节点，点击 **启动代理**。本地端口就绪后，点击首页的地址即可复制。
-3. 在应用中设置 SOCKS5 `127.0.0.1:10808` 或 HTTP `127.0.0.1:10809`。Windows、GNOME 和 KDE Plasma 可选 **系统代理**，其他桌面可按应用手动配置。
+2. 首次导入后，RayKoi 会选中第一个节点并自动启动本地代理。需要换节点时，点击目标节点旁的 **切换**。下次打开 RayKoi 时会自动使用上次选中的节点。
+3. 如需让支持系统代理的应用使用 RayKoi，在窗口右上角手动打开 **系统代理**。关闭此开关后，本地代理仍会运行。也可以点击底栏地址复制，在应用中单独设置 SOCKS5 `127.0.0.1:10808` 或 HTTP `127.0.0.1:10809`。
 
 请先阅读 [TUN 说明](docs/tun.md)再启用虚拟网卡。Linux 节点库包含明文凭据，跨设备传输请使用[加密备份](docs/usage.md#工具)。
 

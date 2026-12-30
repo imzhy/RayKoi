@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a portable x64 package from a tested desktop client and pinned Xray."""
+"""Build a portable x64 package with Xray and sing-box."""
 import argparse
 import json
 import mmap
@@ -13,8 +13,10 @@ import tempfile
 import zipfile
 
 if __package__:
+    from . import sing_box
     from .bundle_linux import bundle_linux, sha256
 else:
+    import sing_box
     from bundle_linux import bundle_linux, sha256
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,9 +44,9 @@ def check_mingw_imports(client):
                              "Relink with a current MinGW-w64 toolchain (tested with 12).")
 
 
-def check_linux_binaries(client, xray, *libraries):
+def check_linux_binaries(client, xray, singbox, *libraries):
     """Reject binaries that the oldest supported loader cannot start."""
-    for path in (client, xray, *libraries):
+    for path in (client, xray, singbox, *libraries):
         with path.open("rb") as stream:
             header = stream.read(20)
         # ELF64, little endian, x86-64.
@@ -53,7 +55,7 @@ def check_linux_binaries(client, xray, *libraries):
         info = subprocess.check_output(["readelf", "-W", "-V", path], text=True)
         versions = [tuple(map(int, v.split(".")))
                     for v in re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", info)]
-        # The pinned Xray is statically linked. RayKoi always links glibc.
+        # The pinned Go cores are statically linked. RayKoi always links glibc.
         if not versions and path == client:
             raise ValueError(f"Cannot determine glibc requirement for {path}")
         if versions and max(versions) > LINUX_GLIBC:
@@ -76,7 +78,7 @@ def check_desktop_build(target, client, packages):
     with client.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
         if any(binary.find(token) < 0 for token in markers):
             raise ValueError("Missing renderer fallback. Use the RayKoi desktop build scripts.")
-        if binary.find((ROOT / "src/ui/raykoi.svg").read_bytes()) < 0:
+        if binary.find((ROOT / "assets/raykoi-256.png").read_bytes()) < 0:
             raise ValueError("Missing RayKoi logo. Rebuild the desktop client.")
         missing = [name for name in icons if binary.find((folder / f"{name}.svg").read_bytes()) < 0]
     if missing:
@@ -110,11 +112,14 @@ def notices(target, path, client):
         lines += [
             "Modified gpui_renderer_d3d11 0.3.0 (Apache-2.0) for Windows.",
             "RayKoi tries D3D11 hardware first and supports the Windows WARP",
-            "software renderer, device recovery and opaque HWND presentation.",
+            "software renderer, device recovery, DirectComposition for Mica",
+            "and an opaque HWND fallback.",
             "Wintun 0.14.1 | https://www.wintun.net/ | LICENSE-Wintun.txt", ""
         ]
     lines += [
         "Xray-core 26.12.22 | MPL-2.0 | https://github.com/XTLS/Xray-core",
+        f"sing-box {sing_box.VERSION} | GPL-3.0-or-later | {sing_box.LICENSE}",
+        f"Source for the unmodified sing-box executable | {sing_box.SOURCE}",
         "geoip.dat, geosite.dat | https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612272203",
         "GeoLite2 data created by MaxMind, available from https://www.maxmind.com",
         "Domain lists | https://github.com/v2fly/domain-list-community", ""
@@ -145,7 +150,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=TARGETS)
     parser.add_argument("client", type=Path)
-    parser.add_argument("--runtime", type=Path, help="Directory with Xray executable and LICENSE")
+    parser.add_argument("--runtime", type=Path, help="Directory with both proxy cores and their licenses")
     parser.add_argument("--msvc", action="store_true", help="Use the native Windows dependency list")
     args = parser.parse_args()
     platform = args.platform
@@ -155,14 +160,17 @@ def main():
             parser.error("--msvc requires a Windows client")
         target = "x86_64-pc-windows-msvc"
     runtime = args.runtime or ROOT / ".runtime" / platform
+    sing_box.verify(platform, runtime)
     entries = {
         "raykoi" + ext: args.client,
         "xray" + ext: runtime / ("xray" + ext),
+        "sing-box" + ext: runtime / ("sing-box" + ext),
+        sing_box.LICENSE: runtime / sing_box.LICENSE,
         "LICENSE": ROOT / "LICENSE",
         "LICENSE-Xray.txt": runtime / "LICENSE",
         "README.md": ROOT / "README.md",
     }
-    for asset in ["geoip.dat", "geosite.dat"]:
+    for asset in ["geoip.dat", "geosite.dat", "geoip-cn.json", "geosite-cn.json"]:
         entries[asset] = ROOT / ".runtime" / "assets" / asset
     for doc in (ROOT / "docs").glob("*.md"):
         entries["docs/" + doc.name] = doc
@@ -186,7 +194,7 @@ def main():
         else:
             runtime_dir = Path(temp) / "runtime"
             libraries = bundle_linux(runtime_dir)
-            check_linux_binaries(entries["raykoi"], entries["xray"], *libraries)
+            check_linux_binaries(entries["raykoi"], entries["xray"], entries["sing-box"], *libraries)
             for path in sorted(runtime_dir.rglob("*")):
                 if path.is_file():
                     entries[path.relative_to(temp).as_posix()] = path
@@ -196,7 +204,7 @@ def main():
                     info = archive.gettarinfo(str(src.resolve()), f"{name}/{dest}")
                     info.uid = info.gid = 0
                     info.uname = info.gname = "root"
-                    info.mode = 0o755 if dest in ("raykoi", "xray") else 0o644
+                    info.mode = 0o755 if dest in ("raykoi", "xray", "sing-box") else 0o644
                     with src.open("rb") as file:
                         archive.addfile(info, file)
     print(f"{sha256(output)}  {output.name}")

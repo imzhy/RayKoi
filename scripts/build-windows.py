@@ -22,6 +22,10 @@ def replace(text, old, new):
 
 def patch_renderer(src):
     shutil.copyfile(ROOT / "scripts/windows-warp.rs", src / "raykoi_warp.rs")
+    manifest = src.parent / "Cargo.toml"
+    manifest.write_text(replace(manifest.read_text(encoding="utf-8"), '"Win32_Foundation",',
+                                '"Win32_Foundation", "Win32_System_SystemInformation", "Wdk_System_SystemServices",'),
+                        encoding="utf-8")
 
     # GPUI only calls methods through IDXGIFactory2. Requesting IDXGIFactory6
     # would prevent the device from being created on early Windows 10 builds.
@@ -38,10 +42,16 @@ def patch_renderer(src):
         }
         {""")
         else:
+            # Recovery drops the composition object before rebuilding it. Keep
+            # the HWND's original mode even when the first recovery attempt fails.
+            text = replace(text, "    skip_draws: bool,",
+                           "    disable_direct_composition: bool,\n    skip_draws: bool,\n    reported_present: bool,")
+            text = replace(text, "            skip_draws: false,",
+                           "            disable_direct_composition,\n            skip_draws: false,\n            reported_present: false,")
+            text = replace(text, "let disable_direct_composition = self.direct_composition.is_none();",
+                           "let disable_direct_composition = self.disable_direct_composition;")
             # Only count a real, non-placeholder frame after Present returns
             # S_OK. DXGI_STATUS_OCCLUDED also satisfies HRESULT::is_ok().
-            text = replace(text, "    skip_draws: bool,", "    skip_draws: bool,\n    reported_present: bool,")
-            text = replace(text, "            skip_draws: false,", "            skip_draws: false,\n            reported_present: false,")
             text = replace(text, "        self.skip_draws = true;", "        self.skip_draws = true;\n        self.reported_present = false;")
             text = replace(text, '        result.ok().context("Presenting swap chain failed")',
                            '''        if !self.reported_present && result.0 == 0 && self.width > 1 && self.height > 1 {
@@ -68,13 +78,15 @@ def patch_renderer(src):
     edits = [
         ("mod directx_renderer;", "mod directx_renderer;\nmod raykoi_warp;"),
         ("devices: DirectXDevices,", "devices: Arc<parking_lot::Mutex<DirectXDevices>>,"),
-        # GPUI sets WS_EX_NOREDIRECTIONBITMAP before constructing the renderer.
-        # Opaque HWND swap chains allow changing drivers without replacing HWND.
-        ("pub fn new(disable_direct_composition: bool)", "pub fn new(_disable_direct_composition: bool)"),
+        # The HWND style must agree with the swap chain, including on retry.
+        ("    disable_direct_composition: bool,", "    disable_direct_composition: Arc<AtomicBool>,"),
+        ("!self.disable_direct_composition", "!self.disable_direct_composition.load(Ordering::Acquire)"),
         ('''devices: DirectXDevices::new().context("Creating DirectX devices")?,
             disable_direct_composition,''',
          '''devices: Arc::new(parking_lot::Mutex::new(DirectXDevices::select()?)),
-            disable_direct_composition: true,'''),
+            disable_direct_composition: Arc::new(AtomicBool::new(
+                disable_direct_composition || !raykoi_warp::supports_mica()
+            )),'''),
         ('''D3D11Renderer::new(
             hwnd,
             &self.devices,
@@ -119,6 +131,10 @@ checksum = "{CHECKSUM}"'''
     renderer = stage / "renderer"
     shutil.copytree(Path(packages[0]["manifest_path"]).parent, renderer, dirs_exist_ok=True)
     patch_renderer(renderer / "src")
+    # Cargo resolves the build script and its resources relative to the staged manifest.
+    (stage / "assets").mkdir(exist_ok=True)
+    for rel in ("build.rs", "assets/raykoi.rc", "assets/raykoi.ico"):
+        shutil.copy2(ROOT / rel, stage / rel)
     (stage / "Cargo.lock").write_text(lock, encoding="utf-8")
     manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     (stage / "Cargo.toml").write_text(manifest + f"""

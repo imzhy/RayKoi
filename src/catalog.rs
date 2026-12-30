@@ -1,5 +1,5 @@
 //! A feed owns its nodes. Refresh never discards nodes from another source.
-use crate::{node, subscription};
+use crate::{i18n::LanguageChoice, node, subscription};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,8 +41,17 @@ impl Feed {
         url::Url::parse(&self.url)
             .ok()
             .and_then(|s| s.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "订阅".to_owned())
+            .unwrap_or_else(|| crate::i18n::tr("订阅", "Subscription", "購読", "구독").to_owned())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -51,12 +60,17 @@ pub struct Catalog {
     pub selected: Option<Id>,
     pub nodes: Vec<Entry>,
     pub feeds: Vec<Feed>,
-    pub auto_proxy: bool,
+    // Older clients require this field in profiles and backups. Always write
+    // false and never import a previous session's system proxy choice.
+    #[serde(rename = "auto_proxy", skip_deserializing)]
+    legacy_auto_proxy: bool,
     pub auto_refresh: bool,
     pub groups: HashMap<Id, String>,
     pub rules: crate::routing::Rules,
-    pub english: bool,
-    pub dark: bool,
+    #[serde(default)]
+    pub language: LanguageChoice,
+    #[serde(default)]
+    pub theme: ThemeChoice,
     pub minimize: bool,
 }
 
@@ -211,9 +225,21 @@ mod tests {
         )
     }
     #[test]
+    fn legacy_selection_keeps_the_node_only() -> Result<()> {
+        let mut db = Catalog::default();
+        db.manual(vec![link(1)]);
+        let mut saved = serde_json::to_value(&db)?;
+        saved["auto_proxy"] = true.into();
+        let restored: Catalog = serde_json::from_value(saved)?;
+        assert_eq!(restored.selected, db.selected);
+        assert_eq!(serde_json::to_value(&restored)?["auto_proxy"], false);
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_saved_settings_are_rejected() -> Result<()> {
         let saved = serde_json::to_value(Catalog::default())?;
-        for field in ["groups", "rules", "english", "dark", "minimize"] {
+        for field in ["groups", "rules", "minimize"] {
             let mut partial = saved.clone();
             partial.as_object_mut().unwrap().remove(field);
             assert!(

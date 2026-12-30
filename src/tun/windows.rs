@@ -224,9 +224,13 @@ impl StagingDir {
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        for name in [super::CORE, "wintun.dll", "geoip.dat", "geosite.dat"] {
-            let _ = fs::remove_file(self.0.join(name));
+        for core in [super::Core::Xray, super::Core::SingBox] {
+            let _ = fs::remove_file(self.0.join(core.file()));
+            for name in core.geo_files() {
+                let _ = fs::remove_file(self.0.join(name));
+            }
         }
+        let _ = fs::remove_file(self.0.join("wintun.dll"));
         let _ = fs::remove_dir(&self.0);
     }
 }

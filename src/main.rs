@@ -7,6 +7,10 @@ mod catalog;
 mod engine;
 #[cfg(feature = "desktop")]
 mod http_client;
+#[cfg(feature = "desktop")]
+mod i18n;
+#[cfg(feature = "desktop")]
+mod icon;
 mod lifetime;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 mod linux_renderer;
@@ -52,13 +56,15 @@ struct Ports {
 
 impl Ports {
     fn start(self, node: &node::Node, ca: Option<&std::path::Path>) -> Result<engine::Engine> {
-        let binary = engine::resolve()?;
         let mut config = node::config(node, self.socks, self.http);
+        let core = engine::Core::from_config(&config);
+        let binary = core.resolve()?;
         // Only the local stdio caller can select an isolated CA. Never accept
         // trust material from a subscription or from the clipboard.
         if let Some(path) = ca {
             ensure!(
-                config["outbounds"][0]["streamSettings"]["security"] == "tls",
+                config["outbounds"][0]["streamSettings"]["security"] == "tls"
+                    || config["outbounds"][0]["tls"]["enabled"] == true,
                 "--ca-file 需要 TLS 节点"
             );
             let mut pem = String::new();
@@ -74,12 +80,18 @@ impl Ports {
                     && !pem.contains("PRIVATE KEY"),
                 "需要 PEM 格式的 CA 公钥证书"
             );
-            let tls = &mut config["outbounds"][0]["streamSettings"]["tlsSettings"];
-            tls["useSystemCA"] = false.into();
-            tls["disableSystemRoot"] = true.into();
-            tls["certificates"] = serde_json::json!([{
-                "usage": "verify", "certificate": pem.lines().collect::<Vec<_>>()
-            }]);
+            let outbound = &mut config["outbounds"][0];
+            match core {
+                engine::Core::Xray => {
+                    let tls = &mut outbound["streamSettings"]["tlsSettings"];
+                    tls["useSystemCA"] = false.into();
+                    tls["disableSystemRoot"] = true.into();
+                    tls["certificates"] = serde_json::json!([{
+                        "usage": "verify", "certificate": pem.lines().collect::<Vec<_>>()
+                    }]);
+                }
+                engine::Core::SingBox => outbound["tls"]["certificate"] = pem.into(),
+            }
         }
         engine::Engine::start(&binary, &config, self.socks, self.http)
     }
@@ -151,7 +163,7 @@ fn run() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "raykoi [--socks-port 10808] [--http-port 10809] [--stdio [--ca-file ROOT.pem]]\n--stdio: read one VLESS, VMess, Trojan or Shadowsocks URI from stdin, stop on EOF.\n--ca-file: trust only this private CA for this process."
+                    "raykoi [--socks-port 10808] [--http-port 10809] [--stdio [--ca-file ROOT.pem]]\n--stdio: read one VLESS, VMess, Trojan, Shadowsocks, TUIC or Hysteria2 URI from stdin, stop on EOF.\n--ca-file: trust only this private CA for this process."
                 );
                 return Ok(());
             }

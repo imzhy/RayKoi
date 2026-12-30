@@ -85,7 +85,7 @@ def main():
     print("SDK SHA256", hashlib.sha256(args.sdk.read_bytes()).hexdigest())
     sdk, ordinal_symbols = sdk_imports(args.sdk)
     print(len(sdk), "unique SDK imports")
-    for binary in ("raykoi.exe", "xray.exe", "wintun.dll"):
+    for binary in ("raykoi.exe", "xray.exe", "sing-box.exe", "wintun.dll"):
         check(args.folder / binary, sdk, ordinal_symbols)
 
 

@@ -48,20 +48,21 @@ case "$archive" in
         ;;
     *) usage ;;
 esac
+data=(geoip.dat geosite.dat geoip-cn.json geosite-cn.json LICENSE LICENSE-Xray.txt LICENSE-sing-box.txt THIRD-PARTY-NOTICES.txt)
 if "$installed"; then
     [[ $(dpkg-query -W -f='${Status}' raykoi) == "install ok installed" ]]
     [[ $(dpkg-query -W -f='${Version}' raykoi) == "$(dpkg-deb -f "$archive" Version)" ]]
     [[ $(realpath /usr/bin/raykoi) == /usr/lib/raykoi/raykoi ]]
-    for file in raykoi xray geoip.dat geosite.dat LICENSE LICENSE-Xray.txt THIRD-PARTY-NOTICES.txt; do
+    for file in raykoi xray sing-box "${data[@]}"; do
         cmp "$bin/$file" "/usr/lib/raykoi/$file"
     done
     diff -qr "$bin/runtime" /usr/lib/raykoi/runtime
     cmp "$launcher" /usr/share/applications/raykoi.desktop
     bin=/usr/lib/raykoi
-    echo "Verified installed client, core, rules and launcher against DEB"
+    echo "Verified installed client, cores, rules and launcher against DEB"
 fi
-[[ -x "$bin/raykoi" && -x "$bin/xray" ]]
-for file in geoip.dat geosite.dat LICENSE LICENSE-Xray.txt THIRD-PARTY-NOTICES.txt; do
+[[ -x "$bin/raykoi" && -x "$bin/xray" && -x "$bin/sing-box" ]]
+for file in "${data[@]}"; do
     [[ -s "$bin/$file" ]] || { echo "Missing or empty $file" >&2; exit 1; }
 done
 python3 -B - "$bin" <<'PY'
@@ -74,7 +75,7 @@ from package import check_linux_binaries
 
 root = Path(sys.argv[1])
 libs = verify_runtime(root / "runtime")
-check_linux_binaries(root / "raykoi", root / "xray", *libs)
+check_linux_binaries(root / "raykoi", root / "xray", root / "sing-box", *libs)
 print("PASS Linux x64 binaries, glibc baseline and bundled runtime")
 PY
 sha256sum "$bin/raykoi"
@@ -88,6 +89,7 @@ help_text=$("$bin/raykoi" --help)
 printf '%s\n' "$help_text"
 [[ $help_text == 'raykoi '* ]]
 "$bin/xray" version
+"$bin/sing-box" version
 if "$smoke"; then
     echo "PASS Linux package smoke test"
     exit 0

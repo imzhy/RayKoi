@@ -11,7 +11,7 @@ import time
 from PIL import Image
 from Xlib import X, display
 
-from desktop import wait_for, xdo
+from desktop import has_logo, wait_for, xdo
 from e2e import process, timeout_handler
 
 
@@ -45,7 +45,7 @@ def run(args, env, dpy):
             window = dpy.create_resource_object("window", int(wid))
             print("Composite active, window depth", window.get_geometry().depth, flush=True)
 
-            def check(label, selected=False, min_width=0, min_banner=0):
+            def check(label, selected=False, min_width=0, min_row=20000):
                 end = time.monotonic() + 8
                 while True:
                     if gui.poll() is not None or compositor.poll() is not None:
@@ -56,25 +56,32 @@ def run(args, env, dpy):
                     image = Image.frombytes("RGB", size, raw.data, "raw", "BGRX")
                     client = image.crop((pos.x, pos.y, pos.x + geom.width, pos.y + geom.height))
                     colors = {rgb: count for count, rgb in client.getcolors(geom.width * geom.height)}
-                    counts = [colors.get(tuple(bytes.fromhex(c)), 0)
-                              for c in ("102d3a", "007967", "ffffff", "effaf7", "f000b0")]
-                    dark, teal, white, row, leaked = counts
-                    visible = (geom.width >= min_width and dark > max(min_banner, geom.width * 60) and
-                               teal > 1200 and white > 75000 and leaked < 50 and
-                               (row > 20000 if selected else row < 1000) and
+                    # The middle of the custom title bar is a clear drag area.
+                    title = client.crop((130, 5, geom.width - 145, 44))
+                    clear = sum(title.convert("L").histogram()[230:250])
+                    logo = has_logo(client)
+                    white, row, leaked = [colors.get(c, 0) for c in
+                                          ((255, 255, 255), (239, 244, 253), (240, 0, 176))]
+                    visible = (geom.width >= min_width and clear > title.width * title.height * 0.99 and
+                               logo and white > 75000 and leaked < 50 and
+                               (row > min_row if selected else row < 1000) and
                                image.getpixel((10, 10)) == (240, 0, 176))
                     if visible or time.monotonic() >= end:
                         if args.output:
                             image.save(args.output / f"{label}.png")
-                        print(label, geom.width, geom.height, "banner/logo/white/selected/leaked",
-                              counts, "background", image.getpixel((10, 10)), flush=True)
+                        print(label, geom.width, geom.height, "logo/white/selected/leaked",
+                              (logo, white, row, leaked), "background", image.getpixel((10, 10)), flush=True)
                         if not visible:
                             raise RuntimeError(f"{label}: expected UI colors absent on screen")
-                        return geom.width, dark
+                        return geom.width, row
                     time.sleep(0.2)
 
             # No focus, mouse, clipboard or resize event before the first check.
             check("first")
+            # Openbox may leave a resize border but must not add a second title bar.
+            frame = window.get_full_property(dpy.intern_atom("_NET_FRAME_EXTENTS"), X.AnyPropertyType)
+            if frame is None or len(frame.value) != 4 or frame.value[2] > 8:
+                raise RuntimeError("Expected a RayKoi window without an Openbox title bar")
             xdo("windowfocus", wid)
             with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clip:
                 clip.stdin.write(b"vless://00112233-4455-4677-8899-aabbccddeeff@host.invalid:443"
@@ -82,10 +89,37 @@ def run(args, env, dpy):
                 clip.stdin.close()
                 time.sleep(0.2)
                 xdo("key", "ctrl+v")
-                width, banner = check("pasted", selected=True)
+                width, row = check("pasted", selected=True)
+            # The sidebar has fixed width. The selected row should grow with the window.
             xdo("windowsize", wid, str(width + 64), "720")
-            check("resized", selected=True, min_width=width + 50, min_banner=banner + 4000)
+            check("resized", selected=True, min_width=width + 50, min_row=row + 2000)
             print("PASS visible initial frame, clipboard redraw and resize under X11 Composite")
+
+            def dimensions():
+                geom = window.get_geometry()
+                return geom.width, geom.height
+
+            def click_caption(right):
+                xdo("mousemove", "--window", wid, str(dimensions()[0] - right), "17")
+                time.sleep(0.2)
+                xdo("click", "1")
+
+            restored = dimensions()
+            click_caption(69)
+            wait_for(lambda: all(abs(s - w) <= 16 for s, w in zip(size, dimensions())),
+                     "Layout button did not maximize RayKoi")
+            click_caption(69)
+            wait_for(lambda: dimensions() == restored, "Layout button did not restore RayKoi")
+            click_caption(115)
+            wait_for(lambda: window.get_attributes().map_state == X.IsUnmapped,
+                     "Minimize button did not hide RayKoi")
+            xdo("windowmap", wid)
+            wait_for(lambda: window.get_attributes().map_state == X.IsViewable,
+                     "RayKoi did not reopen after minimize")
+            click_caption(23)
+            if gui.wait(timeout=6) != 0:
+                raise RuntimeError("Title bar close failed")
+            print("PASS custom title bar, maximize, restore, minimize and normal close")
 
 
 if __name__ == "__main__":

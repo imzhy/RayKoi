@@ -90,7 +90,6 @@ pub fn read(path: &Path, password: &str) -> Result<Import> {
         .context("备份密码不正确或文件已损坏")?;
     let mut data: Catalog = serde_json::from_slice(raw).context("无效备份")?;
     data.verify()?;
-    data.auto_proxy = false;
     data.auto_refresh = false;
     data.minimize = false;
     Ok(Import::Backup(Box::new(data)))
@@ -124,7 +123,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("backup.raykoi");
         let mut data = Catalog::default();
-        data.auto_proxy = true;
         data.auto_refresh = true;
         data.manual(vec![
             "trojan://sensitive@proxy.example:443?security=tls".into(),
@@ -137,7 +135,7 @@ mod tests {
         let Import::Backup(restored) = read(&path, pw)? else {
             panic!()
         };
-        assert!(!restored.auto_proxy && !restored.auto_refresh);
+        assert!(!restored.auto_refresh);
         assert_eq!(restored.nodes[0].link, data.nodes[0].link);
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&path, bytes)?;

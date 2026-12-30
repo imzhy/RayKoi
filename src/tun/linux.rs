@@ -85,7 +85,7 @@ pub(super) fn prepare(name: &str) -> Result<()> {
 }
 
 pub(super) fn interrupt(pid: u32) {
-    // SAFETY: pid is our own still-unreaped Xray child.
+    // SAFETY: pid is our own still-unreaped core child.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }

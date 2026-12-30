@@ -1,10 +1,10 @@
 //! Last-resort child cleanup if RayKoi exits without running destructors.
 //! The owner must still kill and wait for its child on normal shutdown or if
-//! guard installation fails. Never look up or terminate other Xray processes.
+//! guard installation fails. Never look up or terminate other core processes.
 
 use std::process::{Child, Command};
 
-/// Call before spawning an ordinary, unprivileged Xray executable. Linux ties
+/// Call before spawning the selected core. Linux ties
 /// the signal to the *thread* that spawns the child, not the thread group.
 /// Keep that worker alive for the entire session. Privileged exec (setuid or
 /// file capabilities) can clear the setting, and descendants do not inherit it.
@@ -76,7 +76,7 @@ pub(crate) fn guard(child: &Child) -> anyhow::Result<Guard> {
     // SAFETY: null security attributes and name select a private unnamed job.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if raw.is_null() {
-        return Err(io::Error::last_os_error()).context("无法为 Xray 创建进程作业");
+        return Err(io::Error::last_os_error()).context("无法为内核创建进程作业");
     }
     // SAFETY: CreateJobObjectW returned a new, valid, uniquely owned handle.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -93,11 +93,11 @@ pub(crate) fn guard(child: &Child) -> anyhow::Result<Guard> {
         )
     };
     if configured == 0 {
-        return Err(io::Error::last_os_error()).context("无法设置 Xray 退出回收策略");
+        return Err(io::Error::last_os_error()).context("无法设置内核退出回收策略");
     }
     // SAFETY: Child owns the live process handle. Assignment does not consume it.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error()).context("无法将 Xray 绑定到客户端进程作业");
+        return Err(io::Error::last_os_error()).context("无法将内核绑定到客户端进程作业");
     }
     Ok(Guard { _job: job })
 }

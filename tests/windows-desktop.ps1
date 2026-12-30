@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Client,
     [ValidateSet('auto','11','10')][string]$ExpectedWindows = 'auto',
-    [ValidateSet('auto','hardware','software','fallback')][string]$Renderer = 'auto'
+    [ValidateSet('auto','hardware','software','fallback')][string]$Renderer = 'auto',
+    [ValidateSet('auto','mica','gradient')][string]$ExpectedBackdrop = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,67 @@ public class RayKoiTrayWindowTest {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr handle, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr handle, int show);
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point point);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, uint attr, out int value, uint size);
+    public static int Backdrop(IntPtr h) {
+        int value;
+        Marshal.ThrowExceptionForHR(DwmGetWindowAttribute(h, 38, out value, 4)); // DWMWA_SYSTEMBACKDROP_TYPE
+        return value;
+    }
+    public static bool Dark(IntPtr h) {
+        int value;
+        Marshal.ThrowExceptionForHR(DwmGetWindowAttribute(h, 20, out value, 4)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        return value != 0;
+    }
+    static IntPtr Send(IntPtr h, uint msg, int key, IntPtr point) {
+        IntPtr result;
+        if (SendMessageTimeout(h, msg, (IntPtr)key, point, 2, 2000, out result) == IntPtr.Zero)
+            throw new Exception("Window message failed: " + msg);
+        return result;
+    }
+    public static void Move(IntPtr h) {
+        // Exercise the move loop without taking over the desktop pointer.
+        Rect start, end;
+        if (!GetWindowRect(h, out start)) throw new Exception("Missing window rectangle");
+        Send(h, 0x231, 0, IntPtr.Zero); // WM_ENTERSIZEMOVE
+        try {
+            if (!SetWindowPos(h, IntPtr.Zero, start.Left + 28, start.Top + 12, 0, 0, 0x15) ||
+                !GetWindowRect(h, out end) || (end.Left == start.Left && end.Top == start.Top))
+                throw new Exception("RayKoi window did not move");
+        } finally {
+            Send(h, 0x232, 0, IntPtr.Zero); // WM_EXITSIZEMOVE
+        }
+    }
+    static IntPtr Packed(Point p) {
+        return (IntPtr)((p.Y << 16) | (p.X & 0xffff));
+    }
+    static Point ClientPoint(IntPtr window, int x, int y) {
+        Rect rect;
+        if (!GetClientRect(window, out rect)) throw new Exception("Missing client rectangle");
+        double scale = GetDpiForWindow(window) / 96.0;
+        return new Point { X = (x < 0 ? rect.Right : 0) + (int)(x * scale),
+                           Y = (y < 0 ? rect.Bottom : 0) + (int)(y * scale) };
+    }
+    public static void Click(IntPtr window, int x, int y) {
+        IntPtr point = Packed(ClientPoint(window, x, y));
+        Send(window, 0x200, 0, point);
+        Send(window, 0x201, 1, point);
+        Send(window, 0x202, 0, point);
+    }
+    public static int HitTest(IntPtr window, int x, int y) {
+        // GPUI resolves WM_NCHITTEST against the last mouse move. Send both
+        // to this test window only, without moving the desktop pointer.
+        Point p = ClientPoint(window, x, y);
+        Send(window, 0x200, 0, Packed(p));
+        if (!ClientToScreen(window, ref p)) throw new Exception("Missing screen position");
+        return Send(window, 0x84, 0, Packed(p)).ToInt32();
+    }
     public static bool OpenFromTray(IntPtr window) {
         // Match src/tray/windows.rs: CALLBACK, uID 1, WM_LBUTTONUP. Do not
         // send clicks to Explorer or touch the desktop mouse/clipboard.
@@ -58,6 +120,44 @@ public class RayKoiTrayWindowTest {
     }
 }
 '@
+}
+function Get-RayKoiBackdrop([IntPtr]$Handle) {
+    if ($os.Build -lt 22621) { return 'gradient' }
+    $value = [RayKoiTrayWindowTest]::Backdrop($Handle)
+    if ($value -eq 2) { return 'mica' } # DWMSBT_MAINWINDOW
+    if ($value -in 0,1) { return 'gradient' } # AUTO or NONE
+    throw "Unexpected DWM backdrop type $value"
+}
+
+function Assert-RayKoiTheme([string]$Theme) {
+    $saved = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
+    if ($saved.theme -cne $Theme) { throw "Expected theme $Theme, saved '$($saved.theme)'" }
+    if ((Get-RayKoiBackdrop $window) -ne $backdrop) { throw "Backdrop changed with theme $Theme" }
+    # High contrast and disabled transparency use the gradient, where
+    # the DWM dark-mode flag does not determine the app's colors.
+    if ($backdrop -eq 'mica') {
+        $dark = $Theme -eq 'dark'
+        if ($Theme -eq 'system') {
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            $light = Get-ItemPropertyValue -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue
+            $dark = $light -eq 0
+        }
+        if ([RayKoiTrayWindowTest]::Dark($window) -ne $dark) {
+            throw "Wrong DWM theme for $Theme (expected dark=$dark)"
+        }
+    }
+}
+
+function Wait-RayKoiWindow([bool]$Open) {
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 100
+        $app.Refresh()
+        if ($app.HasExited) { throw 'Client exited during tray test' }
+        $handle = [RayKoiTrayWindowTest]::Find($app, $false)
+        if (($handle -ne 0) -eq $Open) { return $handle }
+    } while ($wait.Elapsed.TotalSeconds -lt 8)
+    throw "Tray did not change window state (expected open=$Open)"
 }
 $bin = (Get-Item -LiteralPath $Client).FullName
 $tempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
@@ -133,6 +233,48 @@ try {
     # The tray callback posts work to the main thread asynchronously.
     Start-Sleep -Milliseconds 500
     $app.Refresh()
+    # HTCAPTION on the brand and empty center, HTCLIENT on the connection header, then
+    # HTMINBUTTON, HTMAXBUTTON (Snap Layouts), and HTCLOSE.
+    foreach ($point in @(@(66,24,2), @(400,24,2), @(-90,81,1), @(-115,17,8), @(-69,17,9), @(-23,17,20))) {
+        $area = [RayKoiTrayWindowTest]::HitTest($window, $point[0], $point[1])
+        if ($area -ne $point[2]) {
+            throw "Unexpected hit at ($($point[0]), $($point[1])): got $area, expected $($point[2])"
+        }
+    }
+    Write-Output 'PASS custom title bar drag area, connection header and three caption buttons'
+    $backdrop = Get-RayKoiBackdrop $window
+    if ($ExpectedBackdrop -ne 'auto' -and $ExpectedBackdrop -ne $backdrop) {
+        throw "Expected $ExpectedBackdrop backdrop, found $backdrop"
+    }
+    [RayKoiTrayWindowTest]::Move($window)
+    if ((Get-RayKoiBackdrop $window) -ne $backdrop) { throw 'Backdrop changed after moving' }
+    Write-Output "PASS window move with $backdrop backdrop"
+
+    $settingsFile = Join-Path $scratch.FullName 'RayKoi/settings.json'
+    Assert-RayKoiTheme 'system'
+    if ($ExpectedBackdrop -ne 'auto') {
+        [RayKoiTrayWindowTest]::Click($window, 76, -60) # Preferences
+        foreach ($choice in @(@('dark', 293), @('light', 263), @('system', 232))) {
+            Start-Sleep -Milliseconds 300
+            [RayKoiTrayWindowTest]::Click($window, -98, 191) # Theme dropdown
+            Start-Sleep -Milliseconds 250
+            [RayKoiTrayWindowTest]::Click($window, -98, $choice[1])
+            # Deliver WM_THEMECHANGED only to the test instance. Never change
+            # the host preference or broadcast to other applications.
+            if (-not [RayKoiTrayWindowTest]::PostMessage($tray, 0x031A, 0, 0)) {
+                throw 'Unable to notify the test client about a theme change'
+            }
+            Start-Sleep -Milliseconds 250
+            Assert-RayKoiTheme $choice[0]
+        }
+        [RayKoiTrayWindowTest]::Click($window, -26, -16) # Hide to tray
+        [void](Wait-RayKoiWindow $false)
+        if (-not [RayKoiTrayWindowTest]::OpenFromTray($tray)) { throw 'Tray reopen failed' }
+        $window = Wait-RayKoiWindow $true
+        Start-Sleep -Milliseconds 300
+        Assert-RayKoiTheme 'system'
+        Write-Output "PASS dark/light/system dropdown, theme notification and tray reopen with $backdrop backdrop"
+    }
     if ($app.HasExited -or [RayKoiTrayWindowTest]::Find($app, $false) -ne $window -or
         [RayKoiTrayWindowTest]::Find($app, $true) -ne $tray -or
         -not [RayKoiTrayWindowTest]::PostMessage($window, 0x10, 0, 0) -or

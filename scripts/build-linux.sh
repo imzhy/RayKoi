@@ -153,6 +153,6 @@ fi
 out="$CARGO_TARGET_DIR/linux"
 mkdir -p "$out"
 strip --strip-unneeded -o "$out/raykoi" "$CARGO_TARGET_DIR/debug/raykoi"
-install -m755 .runtime/linux/xray "$out/xray"
-install -m644 .runtime/assets/{geoip,geosite}.dat "$out/"
+install -m755 .runtime/linux/{xray,sing-box} "$out/"
+install -m644 .runtime/assets/{geoip,geosite}{.dat,-cn.json} "$out/"
 echo "Built $out/raykoi"

@@ -152,6 +152,125 @@ fn shadowsocks_sip002_legacy_and_2022() {
     }
 }
 
+#[test]
+fn tuic_subscription_link_selects_sing_box_and_preserves_tls() {
+    let link = format!(
+        "tuic://{ID}:demo%40%3A+%2F@[2001:db8::2]:8443/?allow_insecure=0&alpn=h3\
+         &congestion_control=bbr&disable_sni=0&sni=server.example&udp_relay_mode=native#TUIC%205"
+    );
+    let node = parse(&link).unwrap();
+    assert!(node.uses_sing_box());
+    assert_eq!(node.protocol(), "tuic");
+    assert_eq!(node.name, "TUIC 5");
+    assert_eq!(node.label(), "TUIC v5 / QUIC / TLS");
+    let cfg = config(&node, 1080, 8080);
+    assert_eq!(cfg["log"]["disabled"], true);
+    for (i, protocol, port) in [(0, "socks", 1080), (1, "http", 8080)] {
+        assert_eq!(cfg["inbounds"][i]["listen"], "127.0.0.1");
+        assert_eq!(cfg["inbounds"][i]["type"], protocol);
+        assert_eq!(cfg["inbounds"][i]["listen_port"], port);
+    }
+    assert_eq!(
+        cfg["outbounds"],
+        json!([{
+            "tag":"proxy","type":"tuic","server":"2001:db8::2","server_port":8443,
+            "uuid":ID,"password":"demo@:+/","congestion_control":"bbr","udp_relay_mode":"native",
+            "zero_rtt_handshake":false,
+            "tls":{"enabled":true,"insecure":false,"server_name":"server.example","alpn":["h3"],"disable_sni":false}
+        }])
+    );
+    let link = format!("tuic://{ID}%3Ademo@server.example:443?udp-relay-mode=quic&reduce_rtt=1");
+    let out = parse(&link).unwrap().outbound();
+    assert_eq!(out["tls"]["alpn"], json!(["h3"]));
+    assert_eq!(out["tls"]["server_name"], "server.example");
+    assert_eq!(out["udp_relay_mode"], "quic");
+    assert_eq!(out["zero_rtt_handshake"], true);
+}
+
+#[test]
+fn hysteria2_aliases_prefer_xray_and_keep_auth_on_the_transport() {
+    let link = "hy2://user:p%40ss+%3A%2F@example.org/?sni=tls.example&insecure=0#Demo";
+    let node = parse(link).unwrap();
+    assert_eq!(node.protocol(), "hysteria2");
+    assert_eq!(node.label(), "Hysteria2 / QUIC / TLS");
+    assert!(!node.uses_sing_box());
+    let cfg = config(&node, 1080, 8080);
+    let out = &cfg["outbounds"][0];
+    assert_eq!(
+        out,
+        &parse(&link.replace("hy2:", "hysteria2:"))
+            .unwrap()
+            .outbound()
+    );
+    assert_eq!(out["protocol"], "hysteria");
+    assert_eq!(
+        out["settings"],
+        json!({"version":2,"address":"example.org","port":443})
+    );
+    assert_eq!(
+        out["streamSettings"],
+        json!({
+            "network":"hysteria","security":"tls",
+            "hysteriaSettings":{"version":2,"auth":"user:p@ss+:/"},
+            "tlsSettings":{"serverName":"tls.example","alpn":["h3"],"useSystemCA":true}
+        })
+    );
+}
+
+#[test]
+fn hysteria2_hopping_and_obfuscation_use_xray_finalmask() {
+    let link = "hysteria2://demo@[::1]:443,4000-5050?obfs=salamander&obfs-password=p%26q";
+    let node = parse(link).unwrap();
+    assert!(!node.uses_sing_box());
+    assert_eq!(node.address, "::1");
+    assert_eq!(node.port, 443);
+    let out = node.outbound();
+    let mask = &out["streamSettings"]["finalmask"];
+    assert_eq!(
+        mask["udp"][0],
+        json!({"type":"salamander","settings":{"password":"p&q"}})
+    );
+    assert_eq!(mask["udp"][1]["type"], "udphop");
+    assert_eq!(mask["udp"][1]["settings"]["remotePorts"], "443,4000-5050");
+    let gecko =
+        parse("hy2://demo@host.example:443?mport=5000-6000&obfs=gecko&obfs-password=test").unwrap();
+    let mask = &gecko.outbound()["streamSettings"]["finalmask"];
+    assert_eq!(mask["udp"][0]["settings"]["packetSize"], "512-1200");
+    assert_eq!(mask["udp"][1]["settings"]["remotePorts"], "5000-6000");
+}
+
+#[test]
+fn quic_rejects_invalid_credentials_and_unsafe_options_without_echoing_links() {
+    let tuic = format!("tuic://{ID}:secret@server.example:443");
+    for link in [
+        "tuic://secret@server.example:443".into(),
+        "tuic://invalid:secret@server.example:443".into(),
+        format!("tuic://{ID}:@server.example:443"),
+        format!("{tuic}?version=4"),
+        format!("{tuic}?allow_insecure=1"),
+        format!("{tuic}?skip-cert-verify=true"),
+        format!("{tuic}?congestion_control=unknown"),
+        format!("{tuic}?udp_relay_mode=invalid"),
+        format!("{tuic}?sni=one&server_name=two"),
+        format!("{tuic}?disable_sni=yes"),
+        format!("{tuic}?alpn=h3,%0D"),
+        format!("{tuic}?obfs=salamander"),
+        "hy2://secret@server.example:0".into(),
+        "hy2://secret@server.example:443,65536".into(),
+        "hy2://secret@server.example:5000-4000".into(),
+        "hy2://secret@server.example:4000-5000?mport=443".into(),
+        "hy2://secret@server.example:443/?obfs=salamander".into(),
+        "hy2://secret@server.example:443?insecure=true".into(),
+        "hy2://secret@server.example:443?security=none".into(),
+        "hy2://secret@server.example:443?congestion_control=bbr".into(),
+        "hy2://secret@server.example/path".into(),
+    ] {
+        let error = parse(&link).err().expect("invalid QUIC link accepted");
+        let error = format!("{error:#}");
+        assert!(!error.contains(ID) && !error.contains("secret"));
+    }
+}
+
 // Explicit opt-in to launching the external binary. All links are artificial;
 // run -test checks configuration only, without opening a connection.
 #[test]
@@ -170,6 +289,9 @@ fn xray_accepts_generated_outbounds() {
         vmess(json!({"add":"example.org","port":"443","id":ID,"net":"ws","tls":"tls"})),
         "trojan://example@example.org:443".into(),
         "trojan://example@example.org:443?type=ws&path=/api".into(),
+        "hysteria2://user:example@example.org:443?sni=tls.example".into(),
+        "hy2://demo@example.org:443,5000-6000?obfs=salamander&obfs-password=test".into(),
+        "hy2://demo@example.org:443?obfs=gecko&obfs-password=test".into(),
         "ss://aes-128-gcm:example@example.org:443".into(),
         format!(
             "ss://2022-blake3-aes-256-gcm:{}@example.org:443",
@@ -177,6 +299,7 @@ fn xray_accepts_generated_outbounds() {
         ),
     ] {
         let node = parse(&link).unwrap();
+        assert!(!node.uses_sing_box());
         let mut cmd = Command::new(&binary);
         #[cfg(windows)]
         {

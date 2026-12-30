@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/tray.py CLIENT XRAY [--hide]"""
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -11,13 +12,13 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from desktop import wait_for, xdo
+from desktop import NAV, PREFS, SYSTEM_PROXY, open_ui, wait_for, xdo
 from e2e import fixture, listening, process, timeout_handler
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
 PROPS = "org.freedesktop.DBus.Properties"
-SHOW, START, STOP, QUIT = "打开 RayKoi", "启动代理", "停止代理", "退出 RayKoi"
+SHOW, QUIT = "打开 RayKoi", "退出 RayKoi"
 
 
 class Watcher(dbus.service.Object):
@@ -50,6 +51,7 @@ def run(args, lab):
     env = lab.client_env()
     env.pop("WAYLAND_DISPLAY", None)
     env.update(HOME=str(lab.directory), XDG_CONFIG_HOME=str(lab.directory / "config"),
+               LANGUAGE="zh_CN", LC_ALL="C.UTF-8",
                XDG_RUNTIME_DIR=str(lab.directory), XDG_CURRENT_DESKTOP="GNOME", GSETTINGS_BACKEND="keyfile")
     argv = [str(args.client.resolve()), "--socks-port", str(lab.socks_port),
             "--http-port", str(lab.http_port)]
@@ -88,29 +90,38 @@ def run(args, lab):
 
         def state(running):
             layout = entries()
-            return (layout[START][1] != running and layout[STOP][1] == running
+            return ("启动代理" not in layout and "停止代理" not in layout
+                    and layout[SHOW][1] and layout[QUIT][1]
                     and listening(lab.http_port) == running and listening(lab.socks_port) == running)
 
+        def window_click(x, y):
+            xdo("mousemove", "--window", win, str(x), str(y))
+            time.sleep(0.25)
+            xdo("click", "1")
+            time.sleep(0.4)
+
+        def proxy_mode():
+            return sp.check_output(["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                                   env=env, timeout=4).strip()
+
         until(lambda: state(False), "Unexpected initial tray state")
-        win = xdo("search", "--onlyvisible", "--pid", str(gui.pid)).splitlines()[0]
-        xdo("windowfocus", win)
+        win = open_ui(gui)
         with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clipboard:
             clipboard.stdin.write(lab.link().encode())
             clipboard.stdin.close()
             time.sleep(0.6)
             xdo("key", "ctrl+v")
-            time.sleep(0.5)
+            profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi" / "profiles.v1"
+            until(lambda: profile.exists() and json.loads(profile.read_text())["nodes"],
+                  "No pasted node before testing tray actions")
+        until(lambda: state(True), "Tray did not reflect automatic startup")
+        assert proxy_mode() == b"'none'"
         # Private keyfile backend only. Quit while connected must also restore it.
-        xdo("mousemove", "--window", win, "795", "605")
-        time.sleep(0.2)
-        xdo("click", "1")
-        time.sleep(0.4)
+        window_click(*SYSTEM_PROXY)
+        until(lambda: proxy_mode() == b"'manual'", "Could not turn on system proxy")
         if args.minimize:
-            for x, y in [(568, 38), (776, 376)]:
-                xdo("mousemove", "--window", win, str(x), str(y))
-                time.sleep(0.25)
-                xdo("click", "1")
-                time.sleep(0.4)
+            for x, y in [NAV["prefs"], PREFS["minimize"]]:
+                window_click(x, y)
             xdo("windowminimize", win)
             until(lambda: not visible(), "Minimize failed")
             time.sleep(0.7)
@@ -121,30 +132,25 @@ def run(args, lab):
             win = restored
             print("PASS native X11 minimize to tray")
         if args.hide:
-            xdo("mousemove", "--window", win, "790", "40")
-            time.sleep(0.2)
-            xdo("click", "1")
+            window_click(834, 688)
             until(lambda: not visible(), "Tray button did not hide RayKoi")
-        click(START)
-        until(lambda: state(True), "Tray start failed")
         lab.check()
         click(SHOW)
         until(visible, "Tray Show did not restore RayKoi")
-        click(STOP)
-        until(lambda: state(False), "Tray stop failed")
-        lab.assert_stopped()
-        click(START)
-        until(lambda: state(True), "Tray restart failed")
-        mode = ["gsettings", "get", "org.gnome.system.proxy", "mode"]
-        if sp.check_output(mode, env=env).strip() != b"'manual'":
-            raise RuntimeError("Tray did not apply system proxy")
+        win = open_ui(gui)
+        assert state(True) and proxy_mode() == b"'manual'"
+        window_click(*SYSTEM_PROXY)
+        until(lambda: proxy_mode() == b"'none'", "Could not disable system proxy")
+        lab.check()
+        window_click(*SYSTEM_PROXY)
+        until(lambda: proxy_mode() == b"'manual'", "Could not re-enable system proxy")
         click(QUIT)
         if gui.wait(timeout=6) != 0:
             raise RuntimeError("Tray quit failed")
-        if sp.check_output(mode, env=env).strip() != b"'none'":
+        if proxy_mode() != b"'none'":
             raise RuntimeError("Tray quit did not restore proxy settings")
         lab.assert_stopped()
-        print("PASS tray registration, menu, hide/show, SOCKS5, HTTP, stop/restart, quit + restoration")
+        print("PASS tray menu, hide/show, continuous local forwarding, quit and restoration")
 
 
 if __name__ == "__main__":

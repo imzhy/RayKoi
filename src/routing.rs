@@ -1,13 +1,37 @@
-//! Only typed rules cross the privilege boundary. Never accept Xray paths or raw fragments.
+//! Only typed rules cross the privilege boundary. Never accept paths or raw fragments.
+mod sing_box;
+
 use crate::{
     Ports,
-    engine::{self, Engine},
+    engine::{Core, Engine},
     node,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use sing_box::append_sing_box_tun;
 use std::net::IpAddr;
+
+impl Core {
+    pub fn geo_files(self) -> [&'static str; 2] {
+        match self {
+            Self::Xray => ["geoip.dat", "geosite.dat"],
+            Self::SingBox => ["geoip-cn.json", "geosite-cn.json"],
+        }
+    }
+}
+
+const LAN_CIDRS: [&str; 9] = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -18,7 +42,7 @@ pub enum Mode {
     China,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rules {
     pub mode: Mode,
@@ -47,7 +71,17 @@ fn parts(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
         .filter(|s| !s.is_empty())
 }
-fn targets(s: &str) -> Result<(Vec<String>, Vec<String>)> {
+type Targets = (Vec<String>, Vec<String>);
+
+struct Parsed {
+    direct: Targets,
+    proxy: Targets,
+    blocked: Targets,
+    dns: Vec<String>,
+    internal: Vec<String>,
+}
+
+fn targets(s: &str) -> Result<Targets> {
     ensure!(s.len() <= 8192, "规则过长");
     let (mut domains, mut ips) = (vec![], vec![]);
     for part in parts(s) {
@@ -73,7 +107,7 @@ fn targets(s: &str) -> Result<(Vec<String>, Vec<String>)> {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')),
                 "请输入有效域名、IP 或 CIDR，多个值用逗号分隔"
             );
-            domains.push(format!("domain:{}", name.to_ascii_lowercase()));
+            domains.push(name.to_ascii_lowercase());
         }
         ensure!(domains.len() + ips.len() <= 512, "每组最多 512 条规则");
     }
@@ -95,7 +129,7 @@ impl Rules {
     pub fn needs_geo(&self) -> bool {
         self.mode == Mode::China
     }
-    pub fn apply(&self, config: &mut Value) -> Result<()> {
+    fn parse(&self) -> Result<Parsed> {
         let direct = targets(&self.direct)?;
         let proxy = targets(&self.proxy)?;
         let blocked = targets(&self.blocked)?;
@@ -105,6 +139,31 @@ impl Rules {
             internal.is_empty() || !direct.0.is_empty(),
             "使用直连 DNS 前，请在直连规则中添加至少一个域名"
         );
+        Ok(Parsed {
+            direct,
+            proxy,
+            blocked,
+            dns,
+            internal,
+        })
+    }
+    pub fn apply(&self, config: &mut Value) -> Result<()> {
+        let parsed = self.parse()?;
+        if matches!(Core::from_config(config), Core::SingBox) {
+            return sing_box::apply(self, parsed, config);
+        }
+        let Parsed {
+            mut direct,
+            mut proxy,
+            mut blocked,
+            dns,
+            internal,
+        } = parsed;
+        for domains in [&mut direct.0, &mut proxy.0, &mut blocked.0] {
+            for domain in domains {
+                domain.insert_str(0, "domain:");
+            }
+        }
         let split = matches!(self.mode, Mode::Rules | Mode::China);
         let mut rules = Vec::new();
         let mut freedom = json!({"tag":"direct","protocol":"freedom","settings":{}});
@@ -146,7 +205,7 @@ impl Rules {
             }
             if self.lan {
                 rules.push(json!({"type":"field","domain":["domain:localhost","domain:local"],"outboundTag":"direct"}));
-                rules.push(json!({"type":"field","ip":["10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct"}));
+                rules.push(json!({"type":"field","ip":LAN_CIDRS,"outboundTag":"direct"}));
             }
             if self.needs_geo() {
                 rules.push(json!({"type":"field","domain":["geosite:cn"],"outboundTag":"direct"}));
@@ -158,19 +217,17 @@ impl Rules {
         Ok(())
     }
     pub fn verify(&self) -> Result<()> {
-        self.apply(&mut json!({"outbounds":[]}))
+        self.parse().map(|_| ())
     }
     pub fn start(&self, ports: Ports, link: &str) -> Result<Engine> {
-        let binary = engine::resolve()?;
+        let config = self.config(ports, link)?;
+        let core = Core::from_config(&config);
+        let binary = core.resolve()?;
         if self.needs_geo() {
-            for file in ["geoip.dat", "geosite.dat"] {
-                ensure!(
-                    binary.with_file_name(file).is_file(),
-                    "缺少 geoip.dat 或 geosite.dat"
-                );
+            for file in core.geo_files() {
+                ensure!(binary.with_file_name(file).is_file(), "缺少分流文件 {file}");
             }
         }
-        let config = self.config(ports, link)?;
         Engine::start(&binary, &config, ports.socks, ports.http)
     }
     pub fn config(&self, ports: Ports, link: &str) -> Result<Value> {

@@ -12,6 +12,7 @@ out=${2:-$(mktemp -d /tmp/raykoi-wayland-results.XXXXXXXX)}
 mkdir -p -- "$out"
 out=$(realpath -- "$out")
 echo "Wayland test artifacts: $out"
+cd "$(dirname "$0")"
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY DBUS_SESSION_BUS_ADDRESS XRAY_PATH
 export LIBGL_ALWAYS_SOFTWARE=1 GSETTINGS_BACKEND=keyfile
 dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp' \
@@ -26,6 +27,7 @@ import time
 
 from PIL import Image, ImageChops
 from Xlib import X, display
+from desktop import NAV, has_logo
 
 client, out = sys.argv[1], Path(sys.argv[2])
 
@@ -46,6 +48,15 @@ def mask(image, color):
     r, g, b = diff.split()
     largest = ImageChops.lighter(ImageChops.lighter(r, g), b)
     return largest.point([255] * 4 + [0] * 252)
+
+
+def nav_selected(image, bounds, logical_y):
+    # The sidebar stays fixed as the panel grows. Allow antialiasing at the
+    # rounded ends of the 3 x 16 marker on the test compositor's 1x output.
+    left, top, _, _ = bounds
+    y = top + logical_y
+    marker = image.crop((left + 10, y - 8, left + 13, y + 8))
+    return any(mask(marker, color).histogram()[255] > 24 for color in ("#0067c0", "#4cc2ff"))
 
 
 def xdo(*args):
@@ -103,36 +114,36 @@ with ExitStack() as stack:
             time.sleep(0.25)
 
     def home_view(image):
-        banner = mask(image, "#102d3a")
-        if banner.histogram()[255] < 55000:
+        # Locate the white panel inside the gradient and exclude Weston's
+        # isolated white pixels and the client-side shadow.
+        panel = mask(image, "#ffffff")
+        if panel.histogram()[255] < 80000:
             return None
-        left, top, right, bottom = banner.getbbox()
-        if not (650 <= right - left <= 920 and 125 <= bottom - top <= 140):
+        columns = panel.resize((image.width, 1), Image.BOX).point(lambda n: 255 if n >= 60 else 0)
+        rows = panel.resize((1, image.height), Image.BOX).point(lambda n: 255 if n >= 55 else 0)
+        if not columns.getbbox() or not rows.getbbox():
             return None
-        # The 20px client-side shadow is not usable space. Verify the
-        # initially visible status line, below the endpoint tiles.
-        footer = image.crop((left + 18, top + 566, right - 20, top + 597))
-        if sum(footer.convert("L").histogram()[:160]) < 120:
+        x0, _, x1, _ = columns.getbbox()
+        _, y0, _, y1 = rows.getbbox()
+        left, top, right, bottom = x0 - 177, y0 - 49, x1 + 13, y1 + 33
+        if not (740 <= right - left <= 900 and 620 <= bottom - top <= 720):
             return None
-        # Locate the selected Home tab so title bar decorations and window
-        # placement do not influence the input coordinates.
-        header = image.crop((left, top - 55, right, top - 12))
-        active = mask(header, "#d6f4ea").getbbox()
-        if active and 35 <= active[2] - active[0] <= 90:
-            x1, y1, x2, y2 = active
-            return ((left, top, right, bottom), left + (x1 + x2) // 2 + (x2 - x1) + 4,
-                    top - 55 + (y1 + y2) // 2)
+        # Check the short ready message, excluding its icon and the endpoints.
+        footer = image.crop((left + 31, bottom - 30, left + 160, bottom - 2))
+        if sum(footer.convert("L").histogram()[:185]) < 35:
+            return None
+        bounds = (left, top, right, bottom)
+        if nav_selected(image, bounds, NAV["nodes"][1]) and has_logo(image, left, top):
+            return bounds
 
-    bounds, x, y = capture("home", home_view)
-    print("Native Wayland banner", bounds, "Tools tab", x, y)
-    # The tile alone can be visible even if the embedded SVG is missing.
-    left, top = bounds[:2]
+    bounds = capture("home", home_view)
+    left, top, right, bottom = bounds
+    tools_x, tools_y = NAV["tools"]
+    x, y = left + tools_x, top + tools_y
+    body = (left + 177, top + 113, right - 13, bottom - 33)
+    print("Native Wayland content", body, "Tools tab", x, y)
     with Image.open(out / "home.png") as screen:
-        logo = screen.crop((left + 5, top - 40, left + 29, top - 16))
-        pixels = mask(logo, "#ffffff").histogram()[255]
-        if pixels < 40:
-            raise RuntimeError(f"Missing embedded Home SVG ({pixels} white pixels)")
-        print("Embedded Home SVG pixels", pixels)
+        home_body = screen.crop(body)
     if os.environ.get("RAYKOI_EXPECT_BUNDLED") == "1":
         maps = Path(f"/proc/{app.pid}/maps").read_text()
         runtime = Path(client).parent / "runtime"
@@ -162,16 +173,16 @@ with ExitStack() as stack:
     xdo("mousemove", x, y + 100)
 
     def tools_view(image):
-        body = image.crop(bounds)
-        tab = image.crop((x - 15, y - 12, x + 15, y + 12))
-        return (mask(tab, "#d6f4ea").histogram()[255] > 250
-                and mask(body, "#102d3a").histogram()[255] < 500
-                and mask(body, "#ffffff").histogram()[255] > 45000)
+        tools_body = image.crop(body)
+        changed = ImageChops.difference(home_body, tools_body).convert("L").histogram()
+        return (nav_selected(image, bounds, tools_y) and not nav_selected(image, bounds, NAV["nodes"][1])
+                and sum(changed[32:]) > 2000
+                and mask(tools_body, "#ffffff").histogram()[255] > 45000)
 
     capture("tools", tools_view)
     # Weston delegates title controls to the application. Closing the window
     # must end RayKoi without simulating a process kill.
-    xdo("mousemove", bounds[2] - 14, y)
+    xdo("mousemove", right - 23, top + 17)
     time.sleep(0.2)
     xdo("click", 1)
     if app.wait(timeout=6) != 0:

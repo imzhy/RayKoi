@@ -194,9 +194,9 @@ impl State {
     }
 
     fn menu(&self, window: HWND) -> Option<Action> {
-        let disabled = |condition| if condition { MF_GRAYED } else { MF_ENABLED };
-        let running = self.running.get();
-        // SAFETY: local menu, static labels, valid owning window. Returning the
+        let [show, quit] =
+            super::menu_labels().map(|label| label.encode_utf16().chain([0]).collect::<Vec<_>>());
+        // SAFETY: local menu, NUL-terminated labels, valid owner. Returning the
         // command ID avoids sending untrusted window messages to the app.
         unsafe {
             let mut point = POINT::default();
@@ -207,48 +207,9 @@ impl State {
             if menu.is_null() {
                 return Some(Action::Show);
             }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                1,
-                if super::english() {
-                    w!("Show RayKoi")
-                } else {
-                    w!("打开 RayKoi")
-                },
-            );
+            AppendMenuW(menu, MF_STRING, 1, show.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(
-                menu,
-                disabled(running),
-                2,
-                if super::english() {
-                    w!("Start proxy")
-                } else {
-                    w!("启动代理")
-                },
-            );
-            AppendMenuW(
-                menu,
-                disabled(!running),
-                3,
-                if super::english() {
-                    w!("Stop proxy")
-                } else {
-                    w!("停止代理")
-                },
-            );
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                4,
-                if super::english() {
-                    w!("Quit RayKoi")
-                } else {
-                    w!("退出 RayKoi")
-                },
-            );
+            AppendMenuW(menu, MF_STRING, 4, quit.as_ptr());
             SetForegroundWindow(window);
             let command = TrackPopupMenu(
                 menu,
@@ -263,8 +224,6 @@ impl State {
             DestroyMenu(menu);
             match command {
                 1 => Some(Action::Show),
-                2 => Some(Action::Start),
-                3 => Some(Action::Stop),
                 4 => Some(Action::Quit),
                 _ => None,
             }
@@ -281,6 +240,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             return DefWindowProcW(window, msg, wp, lp);
         };
         let action = match msg {
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                Some(Action::AppearanceChanged)
+            }
+            WM_POWERBROADCAST if wp == PBT_APMPOWERSTATUSCHANGE as usize => {
+                Some(Action::AppearanceChanged)
+            }
             WM_CLOSE => {
                 EndMenu();
                 PostQuitMessage(0);

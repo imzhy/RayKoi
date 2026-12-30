@@ -2,16 +2,18 @@
 """Exercise the GUI in a dedicated Xvfb session, with a private GSettings file."""
 import argparse
 import base64
+import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess as sp
 import threading
 import time
 
-from desktop import open_ui, xdo, wait_for
+from desktop import NAV, SYSTEM_PROXY, open_ui, xdo, wait_for
 from e2e import fixture, listening, process, timeout_handler
 
 
@@ -35,6 +37,7 @@ def run(args, lab, server):
                XDG_CURRENT_DESKTOP="GNOME", GSETTINGS_BACKEND="keyfile")
     env.pop("WAYLAND_DISPLAY", None)
     profile = root / "raykoi/profiles.v1"
+    settings = profile.with_name("settings.json")
     journal = profile.with_name("system-proxy.json")
 
     def pref(schema, key, value=None):
@@ -56,6 +59,12 @@ def run(args, lab, server):
     def read():
         return json.loads(profile.read_text())
 
+    def local_only():
+        wait_for(lambda: listening(lab.http_port) and listening(lab.socks_port),
+                 "Selected node did not start the local proxy")
+        lab.check()
+        assert restored(), "The local proxy changed the system proxy without a manual request"
+
     def paste(content):
         with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clip:
             clip.stdin.write(content.encode())
@@ -68,14 +77,14 @@ def run(args, lab, server):
         xdo("mousemove", "--window", win, str(x), str(y))
         time.sleep(0.15)
         xdo("click", "1")
-        xdo("mousemove", "1", "1")
+        xdo("mousemove", "--window", win, "5", "340")
         time.sleep(0.4)
 
     def shot(label):
         if args.output:
             sp.run(["import", "-window", win, str(args.output / (label + ".png"))], check=True)
 
-    def stop(child):
+    def kill_client(child):
         child.kill()
         child.wait(timeout=5)
         wait_for(lambda: not listening(lab.http_port) and restored(), "Proxy settings not restored")
@@ -97,79 +106,145 @@ def run(args, lab, server):
         argv.extend(["--socks-port", str(lab.socks_port), "--http-port", str(lab.http_port)])
     with process(argv, env) as gui:
         win = open_ui(gui)
+        # An invalid request with no node must not arm the next import.
+        click(*SYSTEM_PROXY)
+        lab.assert_stopped()
+        assert restored()
         paste(link + "#本地联调\n" + link + "&alpn=http%2F1.1#备用线路")
         wait_for(profile.exists, "No saved nodes")
         assert len(read()["nodes"]) == 2 and profile.stat().st_mode & 0o077 == 0
-        click(135, 235)
+        local_only()
+        click(*NAV["feeds"])
         paste(feed)
         wait_for(lambda: len(read()["nodes"]) == 4, "Missing subscription nodes")
-        click(565, 237)
+        click(565, 143)
         shot("feeds")
         assert read()["auto_refresh"]
         before = profile.read_bytes()
         server.body = b"bad"
-        click(697, 295)
+        click(732, 228)
         wait_for(lambda: server.hits == 2, "No refresh attempt")
         time.sleep(0.4)
         assert before == profile.read_bytes()
         print("PASS manual bulk import, Base64 subscription, failed update retained old nodes")
-        click(55, 235)
-        click(795, 604)
-        assert read()["auto_proxy"] and restored()
-        click(735, 139)
+        click(*NAV["nodes"])
+        # Simulate a failed desktop settings request without touching the host.
+        with profile.with_name("proxy.lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            click(*SYSTEM_PROXY)
+            local_only()
+        print("PASS local forwarding survives a failed system proxy request")
+        click(*SYSTEM_PROXY)
         wait_for(manual, "Did not apply system proxy")
+        assert "auto_proxy" not in json.loads(settings.read_text())
         lab.check()
-        click(699, 358)
+        click(245, 274)
+        assert read()["selected"] == read()["nodes"][0]["id"], "Live name click switched nodes"
+        click(732, 274)
         wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Selection not saved")
-        wait_for(lambda: listening(lab.http_port), "Switch failed")
+        wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
         lab.check()
-        assert manual()
         shot("profiles")
-        click(735, 139)
-        wait_for(restored, "Did not restore original settings")
-        lab.assert_stopped()
-        click(735, 139)
-        wait_for(manual, "Did not apply system proxy on restart")
-        stop(gui)
-        print("PASS system proxy, hot switch and normal + forced-exit restoration")
+        # Finish a SOCKS greeting across the toggle to catch even a fast restart.
+        with socket.create_connection(("127.0.0.1", lab.socks_port), timeout=3) as peer:
+            peer.sendall(b"\x05\x01")
+            click(*SYSTEM_PROXY)
+            wait_for(restored, "Did not restore original settings")
+            peer.sendall(b"\x00")
+            assert peer.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+        local_only()
+        click(*SYSTEM_PROXY)
+        wait_for(manual, "Could not re-enable system proxy")
+        lab.check()
+        kill_client(gui)
+        print("PASS manual system proxy, hot switch and forced-exit restoration")
 
-    # The same profile may move between desktop sessions. Keep the GNOME
-    # preference but do not switch GSettings or block local forwarding on Xfce.
+    # A legacy automatic-switching preference must not turn on system proxy.
+    settings.write_text(json.dumps(dict(json.loads(settings.read_text()), auto_proxy=True)))
     with process(argv, dict(env, XDG_CURRENT_DESKTOP="XFCE")) as gui:
         win = open_ui(gui)
-        click(735, 139)
-        wait_for(lambda: listening(lab.http_port), "Local proxy did not start on Xfce")
-        lab.check()
-        assert restored() and read()["auto_proxy"]
-        click(795, 604)
-        assert restored() and read()["auto_proxy"]
-        stop(gui)
-        print("PASS manual proxy in an unrecognized desktop with saved GNOME preference")
+        local_only()
+        click(*SYSTEM_PROXY)
+        local_only()
+        kill_client(gui)
+        print("PASS local proxy on an unsupported desktop")
 
     data = read()
+    data["auto_proxy"] = True
     data["feeds"][0]["updated"] = 1
     profile.write_text(json.dumps(data))
     server.body = (link + "#刷新后的节点").encode()
     with process(argv, env) as gui:
         win = open_ui(gui)
+        local_only()
         wait_for(lambda: len(read()["nodes"]) == 3, "Stale subscription not refreshed")
         assert read()["nodes"][2]["link"].endswith("刷新后的节点")
         assert read()["selected"] == data["selected"] and restored()
-        click(780, 295)
-        click(780, 295)
+        click(798, 228)
+        click(798, 228)
         assert len(read()["nodes"]) == 2
-        click(135, 235)
-        click(780, 295)
-        click(780, 295)
+        click(*NAV["feeds"])
+        click(798, 228)
+        click(798, 228)
         assert len(read()["nodes"]) == 1 and not read()["feeds"]
-        click(735, 139)
-        wait_for(manual, "Proxy preference not persisted")
+        click(*SYSTEM_PROXY)
+        wait_for(manual, "Could not enable system proxy after relaunch")
         lab.check()
-        click(795, 604)
-        wait_for(restored, "Live proxy toggle did not restore settings")
-        lab.check()
-        stop(gui)
         print("PASS saved selection, due refresh, delete node/feed, live system proxy toggle")
+
+        # A mismatched TLS name makes it possible to verify that deletion
+        # actually restores the first node's forwarding, not just its row.
+        click(*NAV["nodes"])
+        paste(lab.link(sni="wrong.test.invalid"))
+        wait_for(lambda: len(read()["nodes"]) == 2, "Missing alternate node")
+        assert read()["selected"] == data["selected"]
+        click(732, 274)
+        wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Switch failed")
+        wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
+        lab.check(allowed=False)
+        click(798, 274)
+        click(798, 274)
+        wait_for(lambda: len(read()["nodes"]) == 1 and read()["selected"] == data["selected"],
+                 "Deleting the active node did not select the remaining node")
+        wait_for(lambda: listening(lab.http_port) and manual(), "Fallback lost the system proxy")
+        lab.check()
+        click(798, 228)
+        click(798, 228)
+        wait_for(lambda: not read()["nodes"] and read()["selected"] is None,
+                 "Deleting the last node left a selection")
+        wait_for(lambda: not listening(lab.http_port) and not listening(lab.socks_port) and restored(),
+                 "Deleting the last node did not release both ports and restore the system proxy")
+        lab.assert_stopped()
+        paste(link + "#重新导入")
+        local_only()
+        kill_client(gui)
+        print("PASS active node fallback, last node cleanup and local-only restart on import")
+
+    # A first subscription on a clean profile selects a node without a row click.
+    env["XDG_CONFIG_HOME"] = str(lab.directory / "feed-only")
+    profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi/profiles.v1"
+    with process(argv, env) as gui:
+        win = open_ui(gui)
+        click(*NAV["feeds"])
+        paste(feed)
+        wait_for(lambda: listening(lab.http_port), "First subscription did not start the proxy")
+        lab.check()
+        assert pref("", "mode") == "'none'"
+        print("PASS automatic startup from first subscription")
+
+        # Give each loopback subscription a distinct URL and scroll past the first nine.
+        for count in range(2, 13):
+            paste(f"{feed}&n={count}")
+            wait_for(lambda: len(read()["feeds"]) == count, "Missing loopback subscription")
+        feeds = read()["feeds"]
+        xdo("mousemove", "--window", win, "390", "374")
+        xdo("click", "--repeat", "12", "5")
+        time.sleep(0.4)
+        click(798, 600)
+        click(798, 600)
+        wait_for(lambda: read()["feeds"] == feeds[:-1], "Wheel scroll did not reach the last feed")
+        lab.check()
+        print("PASS mouse wheel scrolling and deleting the last subscription")
 
 
 if __name__ == "__main__":

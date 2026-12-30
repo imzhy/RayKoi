@@ -8,6 +8,40 @@ import subprocess as sp
 import time
 from e2e import fixture, listening, process, timeout_handler
 
+# Client coordinates at the default 860 × 704 X11 window size. Navigation
+# stays in the same place when the app language or tray availability changes.
+NAV = {
+    "nodes": (76, 66), "feeds": (76, 104), "routes": (76, 142),
+    "tools": (76, 180), "traffic": (76, 218), "logs": (76, 256),
+    "prefs": (76, 644),
+}
+PREFS = {
+    "search": (260, 143), "appearance": (255, 185), "configuration": (255, 337),
+    "theme": (760, 191), "language": (760, 261), "minimize": (799, 447),
+    "proxy": (799, 563), "tun": (799, 633), "reload": (780, 620),
+}
+THEME_OPTIONS = {"system": (760, 232), "light": (760, 263), "dark": (760, 293)}
+SWITCH_FIRST = (732, 228)
+SYSTEM_PROXY = (807, 81)  # Right side of the connection header on every page.
+
+
+def has_logo(image, left=0, top=0):
+    """Compare the title bar with the full-color launcher artwork at 1x."""
+    from PIL import Image, ImageChops, ImageStat
+    # Ignore the transparent rim, which blends with the current theme.
+    inner = (2, 2, 30, 30)
+    with Image.open(Path(__file__).resolve().parents[1] / "assets/raykoi-256.png") as icon:
+        expected = icon.resize((32, 32)).convert("RGB").crop(inner)
+    # Allow a pixel of compositor rounding and variation from GPU filtering.
+    for dy in (0, -1, 1):
+        for dx in (0, -1, 1):
+            x, y = left + 14 + dx, top + 8 + dy
+            tile = image.crop((x, y, x + 32, y + 32)).convert("RGB")
+            diff = ImageChops.difference(tile.crop(inner), expected)
+            if max(ImageStat.Stat(diff).mean) < 20:
+                return True
+    return False
+
 
 def wait_for(test, message, deadline_seconds=10):
     end = time.monotonic() + deadline_seconds
@@ -20,6 +54,14 @@ def wait_for(test, message, deadline_seconds=10):
 
 def xdo(*args):
     return sp.check_output(["xdotool", *args], timeout=5, text=True).strip()
+
+
+def settings_palette(window, dark):
+    # The first settings card is translucent. Check each BGR channel, ignoring alpha.
+    from Xlib import X
+    data = window.get_image(570, 190, 12, 6, X.ZPixmap, 0xffffffff).data
+    pixels = (data[i:i + 3] for i in range(0, len(data), 4))
+    return sum(max(pixel) < 100 if dark else min(pixel) > 160 for pixel in pixels) > 50
 
 
 def open_ui(child):
@@ -71,10 +113,7 @@ def run(args, lab):
                 def rendered():
                     sp.run(["import", "-window", win, str(path)], check=True, timeout=6)
                     with Image.open(path) as image:
-                        tile = image.crop((28, 20, 63, 55)).convert("RGB")
-                        counts = {rgb: n for n, rgb in tile.getcolors(35 * 35)}
-                        return (counts.get((0, 121, 103), 0) > 500 and
-                                counts.get((255, 255, 255), 0) > 100)
+                        return has_logo(image)
 
                 wait_for(rendered, f"{label}: missing RayKoi logo")
 
@@ -82,11 +121,8 @@ def run(args, lab):
             xdo("mousemove", "--window", win, str(x), str(y))
             time.sleep(0.15)
             xdo("click", "1")
-            xdo("mousemove", "1", "1")
+            xdo("mousemove", "--window", win, "5", "340")
             time.sleep(0.3)
-
-        def toggle():
-            click(737, 137)
 
         def started():
             return listening(lab.socks_port) and listening(lab.http_port)
@@ -97,30 +133,25 @@ def run(args, lab):
             clipboard.stdin.close()
             time.sleep(0.2)
             xdo("key", "ctrl+v")
-            time.sleep(0.5)
-            if started():
-                raise RuntimeError("Import must not launch Xray")
-            screenshot("node")
-            toggle()
-            wait_for(started, "GUI did not launch Xray")
+            wait_for(started, "The first imported node did not launch Xray")
             lab.check()
             screenshot("active")
-            print("PASS clipboard import, GUI start and both proxy protocols")
-            click(180, 600)
+            print("PASS clipboard import, automatic startup and both proxy protocols")
+            click(580, 688)
             copied = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=4)
             if copied != f"socks5h://127.0.0.1:{lab.socks_port}".encode():
                 raise RuntimeError("Wrong clipboard result")
-            toggle()
-            wait_for(lambda: not started(), "Stop button left listeners open")
-            lab.assert_stopped()
-            toggle()
-            wait_for(started, "GUI restart failed")
+            # Enter must leave local forwarding available.
+            xdo("key", "Return")
+            time.sleep(0.4)
             lab.check()
-            print("PASS copy, stop and restart")
+            screenshot("node")
+            print("PASS copy and uninterrupted local forwarding after Enter")
             # Verify that only this test's Xray dies if its owning GUI disappears.
             gui.kill()
             gui.wait(timeout=4)
-            wait_for(lambda: not started(), "Xray survived GUI termination")
+            wait_for(lambda: not listening(lab.socks_port) and not listening(lab.http_port),
+                     "Xray survived GUI termination")
             lab.assert_stopped()
             print("PASS child cleanup after GUI termination")
 

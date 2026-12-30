@@ -53,7 +53,12 @@ pub fn fetch(url: &str) -> Result<Vec<String>> {
 
 async fn download(url: Url) -> Result<Vec<u8>> {
     let client = http_client::client(8, 20, |builder| {
-        let builder = builder.user_agent(concat!("RayKoi/", env!("CARGO_PKG_VERSION")));
+        // Some providers select the share-link feed by client compatibility.
+        let builder = builder.user_agent(concat!(
+            "RayKoi/",
+            env!("CARGO_PKG_VERSION"),
+            " (compatible; v2rayN)"
+        ));
         if loopback(&url) {
             // Do not forward local tokens to a proxy or resolve localhost via DNS.
             builder
@@ -70,7 +75,8 @@ async fn download(url: Url) -> Result<Vec<u8>> {
         .map_err(http_client::request_error)?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
-        "订阅服务未返回 HTTP 200，请检查地址或凭据"
+        "订阅服务返回 HTTP {}，预期 HTTP 200",
+        response.status().as_u16()
     );
     // A compressed or chunked response may have no advertised decoded length.
     ensure!(
@@ -198,6 +204,14 @@ mod tests {
                 used += n;
             }
             assert!(request.starts_with(b"GET /list?token=private "));
+            let headers = std::str::from_utf8(&request[..used]).unwrap();
+            assert!(headers.lines().any(|line| {
+                line.split_once(':').is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("user-agent")
+                        && value.trim().starts_with("RayKoi/")
+                        && value.contains("compatible; v2rayN")
+                })
+            }));
             socket.write_all(&response).unwrap();
         });
         let result = fetch(&format!("http://localhost:{port}/list?token=private#local"));
@@ -209,12 +223,33 @@ mod tests {
     }
 
     #[test]
+    fn compatible_feed_imports_both_cores_and_skips_unknown_protocols() {
+        let link = format!(
+            "{LINK}&encryption=none&mode=multi&host=edge.example&sni=site.example&path=%2Fws&fp=edge"
+        );
+        let tuic = "tuic://00112233-4455-4677-8899-aabbccddeeff:demo@edge.example:443?alpn=h3";
+        let hy2 = "hy2://demo@server.example:443";
+        let body = general_purpose::STANDARD.encode(format!(
+            "unknown://unsupported\n{link}\n{tuic}\n{hy2}\n{tuic}#duplicate\n"
+        ));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(
+            loopback_response(response.into_bytes()).unwrap(),
+            [link.as_str(), tuic, hy2]
+        );
+    }
+
+    #[test]
     fn loopback_fetch_checks_http_status_and_ignores_redirects() {
         for status in [
             "200 OK",
             "206 Partial Content",
             "302 Found",
             "403 Forbidden",
+            "500 Internal Server Error",
         ] {
             let response = format!(
                 "HTTP/1.1 {status}\r\nLocation: /other\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LINK}",
@@ -224,7 +259,9 @@ mod tests {
             if status == "200 OK" {
                 assert_eq!(result.unwrap(), [LINK]);
             } else {
-                assert!(result.unwrap_err().to_string().contains("HTTP 200"));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&format!("HTTP {}", &status[..3])));
+                assert!(error.contains("HTTP 200"));
             }
         }
     }

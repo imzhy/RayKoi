@@ -3,6 +3,7 @@
 use super::{D3D11Renderer, D3D11Session, DirectXDevices, FontRenderingParams};
 use anyhow::{Context, Result};
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
@@ -14,6 +15,17 @@ use windows::{
     },
     core::Interface,
 };
+
+// Keep the original opaque HWND path on systems without DWMWA_SYSTEMBACKDROP_TYPE.
+pub(super) fn supports_mica() -> bool {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    unsafe { RtlGetVersion(&mut version).is_ok() && version.dwBuildNumber >= 22621 }
+}
 
 fn fallback(reason: &str) {
     // A GUI launch normally has no stderr. Diagnostics must never block startup.
@@ -85,16 +97,26 @@ impl D3D11Session {
     ) -> Result<D3D11Renderer> {
         // Do not hold a mutex across potentially reentrant window/DXGI calls.
         let mut devices = self.devices.lock().clone();
+        let composition = self.uses_direct_composition();
         let create = |devices: &DirectXDevices| {
+            if composition && std::env::var("RAYKOI_TEST_FAIL_COMPOSITION").as_deref() == Ok("1") {
+                anyhow::bail!("simulated DirectComposition failure");
+            }
             D3D11Renderer::new(
                 hwnd,
                 devices,
-                self.disable_direct_composition,
+                !composition,
                 font_params,
                 self.invalidate_devices.clone(),
             )
         };
         let renderer = match create(&devices) {
+            Err(error) if composition => {
+                // WS_EX_NOREDIRECTIONBITMAP was set before WM_NCCREATE. Retry
+                // with a new HWND before giving up on the current adapter.
+                self.disable_direct_composition.store(true, Ordering::Release);
+                return Err(error.context("RAYKOI_DCOMP_INIT"));
+            }
             Err(error) if !devices.software() => {
                 // The GPU can pass feature checks yet fail creating buffers,
                 // shaders or the window swap chain. Retry exactly once on WARP.

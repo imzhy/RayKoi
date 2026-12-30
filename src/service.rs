@@ -11,17 +11,18 @@ use std::{sync::mpsc, thread, time::Duration};
 pub enum Command {
     Start {
         link: String,
-        auto: bool,
+        system_proxy: bool,
         tun: bool,
         rules: Rules,
     },
     Disconnect(u64),
-    AutoProxy(bool),
+    SystemProxy(bool),
     Stop,
     Quit,
 }
 pub enum Event {
-    Running(u32),
+    Running { pid: u32, system_proxy: bool },
+    SystemProxyFailed { pid: u32, error: String },
     Traffic(Snapshot),
     Stopped,
     Failed(String),
@@ -97,14 +98,14 @@ impl Session {
         let enabled = match command {
             Command::Start {
                 link,
-                auto,
+                system_proxy,
                 tun,
                 rules,
             } => {
                 // Switching nodes reuses the existing system proxy snapshot.
                 self.engine = None;
                 self.engine = Some(if tun {
-                    anyhow::ensure!(!auto && self.proxy.is_none(), "请先关闭系统代理");
+                    anyhow::ensure!(!system_proxy && self.proxy.is_none(), "请先关闭系统代理");
                     Backend::Tunnel(
                         tun::Session::start(&link, ports, &rules)?,
                         TrafficCounter::new(),
@@ -112,30 +113,43 @@ impl Session {
                 } else {
                     Backend::Local(Managed::start(ports, |p| rules.start(p, &link))?)
                 });
-                auto
+                system_proxy
             }
             Command::Disconnect(_) => unreachable!(),
-            Command::AutoProxy(auto) => {
+            Command::SystemProxy(enabled) => {
                 anyhow::ensure!(
                     !matches!(self.engine, Some(Backend::Tunnel(..))),
                     "TUN 已开启"
                 );
-                auto
+                enabled
             }
             Command::Stop | Command::Quit => {
                 self.stop()?;
                 return Ok(Event::Stopped);
             }
         };
-        let Some(engine) = &self.engine else {
+        let Some(pid) = self.engine.as_ref().map(Backend::pid) else {
             return Ok(Event::Stopped);
         };
+        // A desktop settings error must not tear down the local listeners.
+        if let Err(error) = self.set_system_proxy(ports, enabled) {
+            return Ok(Event::SystemProxyFailed {
+                pid,
+                error: error.to_string(),
+            });
+        }
+        Ok(Event::Running {
+            pid,
+            system_proxy: self.proxy.is_some(),
+        })
+    }
+    fn set_system_proxy(&mut self, ports: Ports, enabled: bool) -> anyhow::Result<()> {
         if enabled && self.proxy.is_none() {
             self.proxy = Some(Watcher::start(ports)?);
         } else if !enabled && let Some(mut guard) = self.proxy.take() {
             guard.restore()?;
         }
-        Ok(Event::Running(engine.pid()))
+        Ok(())
     }
     fn failed(&mut self, err: anyhow::Error) -> Event {
         Event::Failed(self.stop().err().unwrap_or(err).to_string())
@@ -147,7 +161,7 @@ impl Service {
         let (requests, inbox) = mpsc::channel();
         let (events, receiver) = async_channel::unbounded();
         let worker = thread::Builder::new()
-            .name("xray-supervisor".into())
+            .name("core-supervisor".into())
             .spawn(move || {
                 let mut session = Session::default();
                 loop {
@@ -216,5 +230,58 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Core;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    #[ignore = "requires the bundled cores via XRAY_PATH and SING_BOX_PATH"]
+    fn switching_cores_reuses_desktop_ports() -> anyhow::Result<()> {
+        let reserve = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        let (one, two) = (reserve()?, reserve()?);
+        let ports = Ports {
+            socks: one.local_addr()?.port(),
+            http: two.local_addr()?.port(),
+        };
+        drop((one, two));
+        let mut session = Session::default();
+        let mut previous = None;
+        for (link, expected) in [
+            (
+                "vless://00112233-4455-4677-8899-aabbccddeeff@127.0.0.1:443?security=tls",
+                Core::Xray,
+            ),
+            (
+                "tuic://00112233-4455-4677-8899-aabbccddeeff:test@127.0.0.1:443?sni=test.invalid",
+                Core::SingBox,
+            ),
+            ("hy2://test@127.0.0.1:443?sni=test.invalid", Core::Xray),
+        ] {
+            let rules = Rules::default();
+            assert_eq!(Core::from_config(&rules.config(ports, link)?), expected);
+            let command = Command::Start {
+                link: link.into(),
+                system_proxy: false,
+                tun: false,
+                rules,
+            };
+            let Event::Running { pid, system_proxy } = session.apply(ports, command)? else {
+                panic!("the selected core did not start");
+            };
+            assert!(!system_proxy);
+            assert_ne!(Some(pid), previous);
+            previous = Some(pid);
+            session.check()?;
+        }
+        session.stop()?;
+        for port in [ports.socks, ports.http] {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        }
+        Ok(())
     }
 }

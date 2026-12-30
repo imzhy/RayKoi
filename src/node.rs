@@ -1,4 +1,5 @@
-//! Share links -> validated endpoint -> Xray 26.12 flat outbound settings.
+//! Share links -> validated endpoint -> Xray or sing-box configuration.
+mod quic;
 mod shadowsocks;
 mod vmess;
 
@@ -33,6 +34,8 @@ enum Auth {
     Vmess { id: Uuid, cipher: String },
     Trojan { password: String },
     Shadowsocks { method: String, password: String },
+    Tuic(quic::Tuic),
+    Hysteria2(quic::Hysteria2),
 }
 
 #[derive(Clone)]
@@ -51,12 +54,20 @@ enum Security {
 }
 
 impl Node {
+    // Xray implements Hysteria v2 as both an outbound and a transport.
+    // Prefer it for every supported protocol shared by the two cores.
+    pub fn uses_sing_box(&self) -> bool {
+        matches!(self.auth, Auth::Tuic(_))
+    }
+
     pub fn protocol(&self) -> &'static str {
         match self.auth {
             Auth::Vless { .. } => "vless",
             Auth::Vmess { .. } => "vmess",
             Auth::Trojan { .. } => "trojan",
             Auth::Shadowsocks { .. } => "shadowsocks",
+            Auth::Tuic(_) => "tuic",
+            Auth::Hysteria2(_) => "hysteria2",
         }
     }
 
@@ -67,6 +78,8 @@ impl Node {
             Auth::Vmess { .. } => "VMess",
             Auth::Trojan { .. } => "Trojan",
             Auth::Shadowsocks { .. } => return "Shadowsocks / TCP+UDP".into(),
+            Auth::Tuic(_) => return "TUIC v5 / QUIC / TLS".into(),
+            Auth::Hysteria2(_) => return "Hysteria2 / QUIC / TLS".into(),
         };
         let network = if self.websocket { "WS" } else { "TCP" };
         let security = match self.security {
@@ -82,7 +95,9 @@ impl Node {
         format!("{protocol} / {network}{security}{flow}")
     }
 
-    fn settings(&self) -> Value {
+    /// Includes credentials. Only pass this object to the selected core.
+    pub fn outbound(&self) -> Value {
+        let mut protocol = self.protocol();
         let mut settings = json!({"address": self.address,"port":self.port});
         match &self.auth {
             Auth::Vless { id, flow } => {
@@ -101,12 +116,22 @@ impl Node {
                 settings["method"] = json!(method);
                 settings["password"] = json!(password);
             }
+            Auth::Tuic(tuic) => return tuic.outbound(self),
+            Auth::Hysteria2(_) => {
+                protocol = "hysteria";
+                settings["version"] = 2.into();
+            }
         }
-        settings
+        json!({
+            "tag":"proxy", "protocol":protocol,
+            "settings":settings, "streamSettings":self.stream()
+        })
     }
 
     fn stream(&self) -> Value {
-        let mut stream = if self.websocket {
+        let mut stream = if let Auth::Hysteria2(hysteria) = &self.auth {
+            hysteria.stream()
+        } else if self.websocket {
             json!({"network":"ws","wsSettings":{"host":self.host,"path":self.path}})
         } else {
             json!({"network":"tcp"})
@@ -160,7 +185,7 @@ fn b64(value: &str) -> Result<String> {
 type Params = HashMap<&'static str, String>;
 
 fn decode(raw: &str) -> Result<String> {
-    // VLESS uses encodeURIComponent, not form encoding. Keep literal '+' intact.
+    // Share links use percent escaping, not form encoding. Keep literal '+' intact.
     for part in raw.split('%').skip(1) {
         ensure!(
             part.len() >= 2 && part.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit),
@@ -180,6 +205,7 @@ fn parameters(query: &str) -> Result<Params> {
         let (key, value) = field.split_once('=').context("节点参数缺少等号")?;
         let key = match decode(key)?.to_ascii_lowercase().as_str() {
             "type" | "network" | "net" => "type",
+            "mode" => "mode",
             "security" | "tls" => "security",
             "encryption" => "encryption",
             "flow" => "flow",
@@ -240,8 +266,9 @@ pub fn parse(link: &str) -> Result<Node> {
     match scheme.to_ascii_lowercase().as_str() {
         "ss" => return shadowsocks::parse(body),
         "vmess" => return vmess::parse(body),
+        protocol @ ("tuic" | "hy2" | "hysteria2") => return quic::parse(protocol, body),
         "vless" | "trojan" => {}
-        _ => bail!("仅支持 VLESS、VMess、Trojan 或 Shadowsocks"),
+        _ => bail!("仅支持 VLESS、VMess、Trojan、Shadowsocks、TUIC 或 Hysteria2"),
     }
     let url = Url::parse(link).context("节点地址格式无效")?;
     ensure!(
@@ -292,6 +319,14 @@ fn build(auth: Auth, address: String, port: u16, name: String, params: Params) -
         "websocket" | "ws" => true,
         _ => bail!("仅支持 TCP 或 WebSocket 传输"),
     };
+    // Some subscription exporters include mode=multi even on VLESS WebSocket
+    // links. It has no effect on WebSocket and must not change the transport.
+    if let Some(mode) = params.get("mode") {
+        ensure!(
+            websocket && matches!(auth, Auth::Vless { .. }) && mode == "multi",
+            "不支持该传输模式"
+        );
+    }
     if let Auth::Vless { flow, .. } = &auth {
         ensure!(
             flow.is_empty()
@@ -416,8 +451,18 @@ fn build(auth: Auth, address: String, port: u16, name: String, params: Params) -
     })
 }
 
-/// Contains credentials. Send directly to Xray and never log this value.
+/// Contains credentials. Send directly to the selected core and never log this value.
 pub fn config(node: &Node, socks_port: u16, http_port: u16) -> Value {
+    if node.uses_sing_box() {
+        return json!({
+            "log": {"disabled": true},
+            "inbounds": [
+                {"tag":"socks-in","type":"socks","listen":"127.0.0.1","listen_port":socks_port},
+                {"tag":"http-in","type":"http","listen":"127.0.0.1","listen_port":http_port}
+            ],
+            "outbounds": [node.outbound()]
+        });
+    }
     json!({
         "log": {"loglevel": "error", "access": "none"},
         "inbounds": [
@@ -430,10 +475,7 @@ pub fn config(node: &Node, socks_port: u16, http_port: u16) -> Value {
                 "protocol": "http", "settings": {}
             }
         ],
-        "outbounds": [{
-            "tag":"proxy","protocol":node.protocol(),
-            "settings":node.settings(), "streamSettings":node.stream()
-        }]
+        "outbounds": [node.outbound()]
     })
 }
 
@@ -498,6 +540,24 @@ mod tests {
         .unwrap();
         assert_eq!(node.host, "test.example");
         assert_eq!(node.path, "/ws");
+    }
+
+    #[test]
+    fn vless_ws_ignores_only_the_redundant_multi_mode() {
+        let link = format!("vless://{ID}@example.org:443?security=tls&type=ws&path=%2Fws");
+        let plain = parse(&link).unwrap();
+        let multi = parse(&format!("{link}&mode=multi")).unwrap();
+        assert_eq!(config(&plain, 1080, 8080), config(&multi, 1080, 8080));
+        for invalid in [
+            format!("{link}&mode=other"),
+            format!("{link}&mode=multi&mode=multi"),
+            format!("{link}&mode=multi&allowInsecure=1"),
+            format!("vless://{ID}@example.org:443?security=tls&type=tcp&mode=multi"),
+            format!("vless://{ID}@example.org:443?security=tls&type=grpc&mode=multi"),
+            "trojan://example@example.org:443?type=ws&mode=multi".to_owned(),
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

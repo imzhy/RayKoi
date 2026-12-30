@@ -34,10 +34,11 @@ sudo apt-get install build-essential ca-certificates pkg-config cmake clang libc
   libglib2.0-bin libkf5config-bin xdg-desktop-portal
 ```
 
-各发行版使用同一个构建入口。输出目录 `target/linux/` 包含 `raykoi`、`xray` 和分流数据。
+各发行版使用同一个构建入口。输出目录 `target/linux/` 包含 `raykoi`、`xray`、`sing-box` 和分流数据。
 
 ```bash
 python3 scripts/fetch-xray.py --platform linux
+python3 scripts/fetch-sing-box.py --platform linux
 python3 scripts/fetch-assets.py
 bash scripts/build-linux.sh
 ./target/linux/raykoi
@@ -62,6 +63,7 @@ Windows GNU 包使用 `x86_64-pc-windows-gnu` 调试构建并剥离符号。交�
 ```bash
 rustup target add x86_64-pc-windows-gnu
 python3 scripts/fetch-xray.py --platform windows
+python3 scripts/fetch-sing-box.py --platform windows
 python3 scripts/fetch-assets.py
 python3 scripts/tun-fetch.py
 export GPUI_SHADERS_DIR="$PWD/.runtime/shaders"
@@ -75,16 +77,17 @@ python3 scripts/package.py windows "$bin/raykoi-stripped.exe"
 
 ```powershell
 python scripts/fetch-xray.py --platform windows
+python scripts/fetch-sing-box.py --platform windows
 python scripts/fetch-assets.py
 python scripts/tun-fetch.py
 python scripts/build-windows.py --msvc
-Copy-Item .runtime/windows/xray.exe,.runtime/wintun/wintun.dll,.runtime/assets/*.dat -Destination target/x86_64-pc-windows-msvc/debug/
+Copy-Item .runtime/windows/xray.exe,.runtime/windows/sing-box.exe,.runtime/wintun/wintun.dll,.runtime/assets/*.dat,.runtime/assets/*-cn.json -Destination target/x86_64-pc-windows-msvc/debug/
 python scripts/package.py windows target/x86_64-pc-windows-msvc/debug/raykoi.exe --msvc
 ```
 
 ### 生成安装包和校验清单
 
-`scripts/fetch-xray.py` 校验官方内核归档的固定 SHA-256。已有原始 `Xray-linux-64.zip` 或 `Xray-windows-64.zip` 时可加 `--archive-dir <目录>`。`scripts/fetch-assets.py` 下载并核对两份分流数据及 AppImage 运行时。`scripts/tun-fetch.py` 获取并校验 Windows Wintun 0.14.1 x64 和许可文件，获取阶段不安装驱动。
+`scripts/fetch-xray.py` 校验官方内核归档的固定 SHA-256。已有原始 `Xray-linux-64.zip` 或 `Xray-windows-64.zip` 时可加 `--archive-dir <目录>`。`scripts/fetch-assets.py` 下载并核对两份分流数据及 AppImage 运行时，随后生成 sing-box 的中国大陆规则文件。已有两份经过校验的 .dat 文件时也可直接运行 `python3 scripts/singbox_geo.py`。`scripts/tun-fetch.py` 获取并校验 Windows Wintun 0.14.1 x64 和许可文件，获取阶段不安装驱动。
 
 安装包脚本在 Linux 中运行。输入文件位于 `dist/`。Linux 使用同一个 tar.gz，Windows 使用同一个 ZIP。临时目录须支持 Unix 权限和符号链接。以下文件名以 0.4.0 为例。
 
@@ -111,8 +114,8 @@ Windows 安装验收还需要一份安装内容的校验清单。可在构建机
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   mkdir -p RayKoi-verification-0.4.0
-  7z e -o"$tmp" RayKoi-0.4.0-windows-x64-setup.exe raykoi.exe xray.exe wintun.dll geoip.dat geosite.dat
-  (cd "$tmp" && sha256sum raykoi.exe xray.exe wintun.dll geoip.dat geosite.dat) \
+  7z e -o"$tmp" RayKoi-0.4.0-windows-x64-setup.exe raykoi.exe xray.exe sing-box.exe wintun.dll geoip.dat geosite.dat geoip-cn.json geosite-cn.json
+  (cd "$tmp" && sha256sum raykoi.exe xray.exe sing-box.exe wintun.dll geoip.dat geosite.dat geoip-cn.json geosite-cn.json) \
     > RayKoi-verification-0.4.0/Windows-SHA256SUMS
 )
 ```
@@ -127,7 +130,12 @@ cargo test --locked
 cargo test --locked --no-default-features
 RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked xray_accepts_generated_outbounds -- --ignored
 RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked tun::tests -- --include-ignored
+RAYKOI_TEST_SING_BOX="$PWD/target/linux/sing-box" cargo test --locked sing_box_checks_split_and_tun -- --ignored
+XRAY_PATH="$PWD/target/linux/xray" SING_BOX_PATH="$PWD/target/linux/sing-box" cargo test --locked switching_cores_reuses_desktop_ports -- --ignored
+python3 tests/quic.py target/linux/raykoi target/linux/xray target/linux/sing-box
 ```
+
+`tests/quic.py` 在回环地址启动临时服务，分别验证 TUIC 和 Hysteria2 的内核选择、SOCKS5 和 HTTP 转发、未受信任证书拒绝及配置管道关闭后的清理。Windows 可将以上三个程序路径换成解压目录中对应的 `.exe` 文件。测试需要 Python 3.8+ 和 OpenSSL，不修改系统信任库。
 
 ### Linux 发行包
 
@@ -152,6 +160,12 @@ Wayland 测试在 Weston 中清除客户端的 `DISPLAY`，验证首页、底部
 
 `tests/e2e.py` 检查 VLESS + WS + TLS、私有 CA、错误主机名、未受信任证书及 EOF 清理。`tests/protocols.py` 检查其他协议的本机转发。两者使用回环地址、临时测试凭据和真实 Xray 服务端，不把证书装入系统。TUN 配置检查不会创建网卡。KDE 集成测试使用临时 HOME 和 XDG 配置目录，缺少 KConfig 工具时会跳过。
 
+在独立的 D-Bus 会话和 Xvfb 桌面上，可以用模拟的桌面门户发送主题变化通知。测试检查窗口实际配色、固定主题、恢复跟随系统和设置文件是否保持不变。
+
+```bash
+dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/theme.py target/linux/raykoi
+```
+
 ### Windows 发行包
 
 先在 Windows 11 上测试，再在 Windows 10 桌面独立复测。使用 64 位 PowerShell 5.1（.NET Framework 4.8）或 7。安装包验收脚本会比对从对应安装器提取的五个文件的 SHA-256，核实系统类型和版本，再测试自动选择、指定 WARP、模拟设备故障后的 WARP 首帧、托盘、回环转发和退出清理。加 `-RequireHardware` 可要求自动选择必须使用硬件。默认客户端路径为当前用户的安装目录，也可用 `-Client` 指定。以下第一条命令适用于已安装 0.4.0 的 Windows 10 测试机，后面三条适用于独立测试开发构建。
@@ -164,8 +178,21 @@ Wayland 测试在 Weston 中清除客户端的 `DISPLAY`，验证首页、底部
 ./tests/windows-desktop.ps1 -Client ./target/x86_64-pc-windows-msvc/debug/raykoi.exe -ExpectedWindows 11
 ```
 
+在支持 Mica 且已启用透明效果的 Windows 11 22H2 或更高版本上，用下面的命令分别检查原生材质和合成失败后的渐变。脚本会检查窗口移动、主题切换和从托盘重开后的 DWM 属性，使用独立的临时配置。Windows 10 可直接运行第二条桌面测试，无需设置故障模拟变量。
+
+```powershell
+$client = './target/x86_64-pc-windows-msvc/debug/raykoi.exe'
+./tests/windows-desktop.ps1 -Client $client -ExpectedBackdrop mica
+$env:RAYKOI_TEST_FAIL_COMPOSITION = '1'
+try {
+    ./tests/windows-desktop.ps1 -Client $client -ExpectedBackdrop gradient
+} finally {
+    Remove-Item Env:RAYKOI_TEST_FAIL_COMPOSITION
+}
+```
+
 本机回环和虚拟桌面测试无法覆盖真实节点、各厂商显卡驱动和完整的桌面会话。TUN 的授权、实际路由、异常清理及系统代理恢复还需在获准的目标设备上分别验收。
 
 ## 第三方组件
 
-RayKoi 自身的 Apache 2.0 许可证随包放在 `LICENSE` 中。随包提供 [Xray-core 26.12.22 对应源码](https://github.com/XTLS/Xray-core/tree/v26.12.22) 的链接和 MPL 2.0 文本 `LICENSE-Xray.txt`。Windows 包含 `LICENSE-Wintun.txt`。Linux 私有库的来源、版本和校验值见 `runtime/manifest.json`，许可见 `runtime/licenses/`。Rust 依赖、图标、分流数据和 AppImage 运行时等声明见 `THIRD-PARTY-NOTICES.txt`。
+RayKoi 自身的 Apache 2.0 许可证随包放在 `LICENSE` 中。随包提供 [Xray-core 26.12.22 对应源码](https://github.com/XTLS/Xray-core/tree/v26.12.22) 的链接和 MPL 2.0 文本 `LICENSE-Xray.txt`。[sing-box 1.14.12 对应源码](https://github.com/SagerNet/sing-box/tree/v1.14.12) 与许可说明见 `LICENSE-sing-box.txt`。Windows 包含 `LICENSE-Wintun.txt`。Linux 私有库的来源、版本和校验值见 `runtime/manifest.json`，许可见 `runtime/licenses/`。Rust 依赖、图标、分流数据和 AppImage 运行时等声明见 `THIRD-PARTY-NOTICES.txt`。

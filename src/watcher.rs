@@ -54,7 +54,7 @@ impl Watcher {
         io::BufReader::new(helper.0.stdout.take().unwrap()).read_line(&mut result)?;
         ensure!(
             result.trim() == "READY",
-            "系统代理切换失败，请检查桌面设置和权限，或关闭自动切换"
+            "系统代理切换失败，请检查桌面设置和权限，或在应用中手动配置本地代理"
         );
         Ok(helper)
     }

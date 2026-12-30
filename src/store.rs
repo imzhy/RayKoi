@@ -1,4 +1,7 @@
 //! Single-writer, atomic per-user storage. The CLI never opens this directory.
+mod settings;
+pub use settings::SettingsConflict;
+
 use crate::catalog::Catalog;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -31,7 +34,16 @@ pub fn directory() -> Result<PathBuf> {
 pub struct Store {
     _lock: File,
     file: PathBuf,
+    // Compare the actual file, including edits to formatting, before replacing it.
+    settings_bytes: Vec<u8>,
     pub data: Catalog,
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    let mut staged = NamedTempFile::new_in(path.parent().unwrap())?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
 }
 
 pub fn lock(path: &Path) -> Result<File> {
@@ -86,11 +98,14 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Catalog::default(),
             Err(e) => return Err(e).context("无法读取节点数据"),
         };
-        Ok(Self {
+        let mut store = Self {
             _lock: guard,
             file,
+            settings_bytes: Vec::new(),
             data,
-        })
+        };
+        store.init_settings()?;
+        Ok(store)
     }
 
     /// Publish in-memory changes only after committing the complete replacement.
@@ -101,12 +116,19 @@ impl Store {
         #[cfg(windows)]
         let bytes = protect(bytes, true)?;
         ensure!(bytes.len() as u64 <= LIMIT, "节点数据超过 24 MiB");
-        let mut staged = NamedTempFile::new_in(self.file.parent().unwrap())?;
-        staged.write_all(&bytes)?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist(&self.file)
-            .context("保存节点失败，原文件已保留")?;
+        let staged = stage(&self.file, &bytes)?;
+        let settings = self.save_settings(&next)?;
+        if let Err(error) = staged.persist(&self.file) {
+            // Undo a settings change only if an editor has not intervened.
+            if let Some(bytes) = &settings {
+                self.replace_settings(bytes, &self.settings_bytes)
+                    .context("保存节点失败，无法还原 settings.json，请重新加载设置")?;
+            }
+            return Err(error).context("保存节点失败，原文件已保留");
+        }
+        if let Some(bytes) = settings {
+            self.settings_bytes = bytes;
+        }
         self.data = next;
         Ok(())
     }
@@ -172,7 +194,7 @@ mod tests {
         assert!(Store::open(temp.path()).is_err());
         let mut next = Catalog::default();
         next.manual(vec!["vless://00112233-4455-4677-8899-aabbccddeeff@a.example:443?type=ws&security=tls#Example".into()]);
-        next.auto_proxy = true;
+        next.auto_refresh = true;
         store.commit(next.clone())?;
         #[cfg(windows)]
         assert!(!String::from_utf8_lossy(&fs::read(&store.file)?).contains("00112233"));
@@ -185,7 +207,7 @@ mod tests {
         assert!(store.commit(next).is_err());
         drop(store);
         let db = Store::open(temp.path())?.data;
-        assert!(db.auto_proxy);
+        assert!(db.auto_refresh);
         assert_eq!(db.current().unwrap().node().name, "Example");
         Ok(())
     }
