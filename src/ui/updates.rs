@@ -406,7 +406,7 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{COUNTDOWN_SECS, Countdown, Duration, Instant, Phase, Prepared, Updates, oneshot};
 
     fn prepared() -> Prepared {
         let file = serde_json::from_value(serde_json::json!({

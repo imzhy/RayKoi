@@ -1,5 +1,73 @@
 use super::*;
-use crate::catalog::ThemeChoice;
+use crate::{catalog::ThemeChoice, store::Store};
+
+#[test]
+fn v2_keeps_v1_manual_nodes_independent_and_preserves_new_batches() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    run(dir, &MIGRATIONS[..1])?;
+    let profile = dir.join(PROFILE);
+    let legacy = profile_bytes(
+        br#"{
+            "next": 4, "selected": 2,
+            "nodes": [
+                {"id": 1, "feed": null, "link": "trojan://pw@a.example:443"},
+                {"id": 2, "feed": null, "link": "trojan://pw@b.example:443"},
+                {"id": 4, "feed": 3, "link": "trojan://pw@c.example:443"}
+            ],
+            "feeds": [{"id": 3, "url": "https://feed.example/a", "updated": 0}]
+        }"#
+        .to_vec(),
+        true,
+    )?;
+    fs::write(&profile, &legacy)?;
+    let mut store = Store::open(dir)?;
+    let history = fs::read(dir.join(HISTORY))?;
+    assert_eq!(fs::read(&profile)?, legacy);
+    let mut next = store.data.clone();
+    next.manual(vec![
+        "trojan://pw@d.example:443".into(),
+        "trojan://pw@e.example:443".into(),
+    ]);
+    let batch = next.nodes[3].group();
+    assert!(batch > 4);
+    store.commit(next)?;
+    drop(store);
+    let (db, _) = open(dir)?;
+    assert_eq!(db.selected, Some(2));
+    assert_eq!(db.nodes[0].group(), 1);
+    assert_eq!(db.nodes[1].group(), 2);
+    assert_eq!(db.nodes[2].group(), 3);
+    assert_eq!(db.nodes[3].group(), batch);
+    assert_eq!(db.nodes[4].group(), batch);
+    assert_eq!(fs::read(dir.join(HISTORY))?, history);
+    assert!(run(dir, &MIGRATIONS[..1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn v2_keeps_profiles_lazy_and_rejects_invalid_batches_before_publishing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    run(dir, &MIGRATIONS[..1])?;
+    let history = fs::read(dir.join(HISTORY))?;
+    let profile = dir.join(PROFILE);
+    let invalid = profile_bytes(
+        br#"{"next":1,"selected":1,"feeds":[],"nodes":[
+            {"id":1,"feed":null,"link":"trojan://pw@a.example:443","batch":1}
+        ]}"#
+        .to_vec(),
+        true,
+    )?;
+    fs::write(&profile, &invalid)?;
+    assert!(open(dir).is_err());
+    assert_eq!(fs::read(&profile)?, invalid);
+    assert_eq!(fs::read(dir.join(HISTORY))?, history);
+    fs::remove_file(&profile)?;
+    open(dir)?;
+    assert!(!profile.exists());
+    Ok(())
+}
 
 const SECOND: Migration = Migration {
     version: 2,

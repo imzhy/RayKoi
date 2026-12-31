@@ -1,6 +1,6 @@
 [package]
 name = "raykoi"
-version = "0.4.1-alpha"
+version = "0.4.2-alpha"
 edition = "2024"
 description = "An open-source Xray desktop client for Windows and Linux"
 license = "Apache-2.0"

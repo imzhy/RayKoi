@@ -21,7 +21,7 @@ pub fn read(path: &Path) -> Result<Vec<String>> {
     }
 }
 
-pub fn qr(bytes: &[u8]) -> Result<Vec<String>> {
+fn qr(bytes: &[u8]) -> Result<Vec<String>> {
     ensure!(bytes.len() <= LIMIT as usize, "图片过大");
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();

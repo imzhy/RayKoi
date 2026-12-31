@@ -13,7 +13,10 @@ import subprocess as sp
 import threading
 import time
 
-from desktop import NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, open_ui, switch_off, wait_for, xdo
+from desktop import (
+    NAV, PREFS, SWITCH_X, SYSTEM_PROXY, add_action, file_chooser, library_row, node_highlighted,
+    open_ui, switch_off, wait_for, xdo,
+)
 from e2e import fixture, listening, process, timeout_handler
 
 
@@ -30,7 +33,7 @@ class Feed(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(args, lab, server):
+def run(args, lab, server, import_file):
     env = lab.client_env()
     root = lab.directory / "settings"
     env.update(XDG_CONFIG_HOME=str(root), HOME=str(lab.directory),
@@ -67,13 +70,16 @@ def run(args, lab, server):
         lab.check()
         assert restored(), "The local proxy changed the system proxy without a manual request"
 
-    def paste(content):
+    def subscribe(url):
+        add_action(win, "subscribe")
         with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clip:
-            clip.stdin.write(content.encode())
+            clip.stdin.write(url.encode())
             clip.stdin.close()
             time.sleep(0.2)
             xdo("key", "ctrl+v")
-            time.sleep(0.6)
+            time.sleep(0.25)
+            xdo("key", "Return")
+            time.sleep(0.4)
 
     def click(x, y):
         xdo("mousemove", "--window", win, str(x), str(y))
@@ -81,6 +87,10 @@ def run(args, lab, server):
         xdo("click", "1")
         xdo("mousemove", "--window", win, "5", "340")
         time.sleep(0.4)
+
+    def delete_row(index):
+        click(798, library_row(index))
+        click(798, library_row(index))  # Confirm.
 
     def shot(label):
         if args.output:
@@ -133,20 +143,25 @@ def run(args, lab, server):
         click(*SYSTEM_PROXY)
         lab.assert_stopped()
         assert restored()
-        paste(link + "#本地联调\n" + link + "&alpn=http%2F1.1#备用线路")
-        wait_for(profile.exists, "No saved nodes")
-        assert len(read()["nodes"]) == 2 and profile.stat().st_mode & 0o077 == 0
+        click(*NAV["nodes"])
+        import_file(win, link + "#本地联调\n" + link + "&alpn=http%2F1.1#备用线路")
+        wait_for(lambda: profile.exists() and len(read()["nodes"]) == 2, "No saved nodes")
+        assert profile.stat().st_mode & 0o077 == 0
         assert set(read()) == {"next", "selected", "nodes", "feeds"}
+        manual_nodes = read()["nodes"]
+        assert manual_nodes[0]["batch"] == manual_nodes[1]["batch"]
         local_only()
-        click(*NAV["feeds"])
-        paste(feed)
+        subscribe(feed)
         wait_for(lambda: len(read()["nodes"]) == 4, "Missing subscription nodes")
-        click(565, 79)
+        # One batch header and two manual nodes precede the subscription.
+        feed_y = library_row(3)
+        click(751, feed_y)
+        click(650, feed_y + 64)  # More → refresh all subscriptions every 6 hours.
         shot("feeds")
         assert json.loads(settings.read_text())["auto_refresh"] is True
         before = profile.read_bytes()
         server.body = b"bad"
-        click(*SWITCH_FIRST)
+        click(607, feed_y)
         wait_for(lambda: server.hits == 2, "No refresh attempt")
         time.sleep(0.4)
         assert before == profile.read_bytes()
@@ -164,9 +179,17 @@ def run(args, lab, server):
         assert settings.read_bytes() == preferences
         lab.check()
         click(*NAV["nodes"])
-        click(245, 210)
+        server.body = (link + "#组内刷新").encode()
+        click(607, feed_y)
+        wait_for(lambda: len(read()["nodes"]) == 3, "Group update did not replace the feed")
+        refreshed = read()
+        assert refreshed["nodes"][:2] == manual_nodes
+        assert refreshed["nodes"][2]["feed"] == refreshed["feeds"][0]["id"]
+        assert refreshed["nodes"][2]["link"].endswith("#组内刷新")
+        print("PASS refreshing a subscription from its group preserves manual nodes")
+        click(245, library_row(2))
         assert read()["selected"] == read()["nodes"][0]["id"], "Live name click switched nodes"
-        click(732, 210)
+        click(SWITCH_X, library_row(2))
         wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Selection not saved")
         wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
         lab.check()
@@ -234,16 +257,14 @@ def run(args, lab, server):
     with process(argv, env) as gui:
         win = open_ui(gui)
         local_only()
-        wait_for(lambda: len(read()["nodes"]) == 3, "Stale subscription not refreshed")
-        assert read()["nodes"][2]["link"].endswith("刷新后的节点")
+        wait_for(lambda: read()["nodes"][2]["link"].endswith("刷新后的节点"),
+                 "Stale subscription not refreshed")
+        assert len(read()["nodes"]) == 3
         assert read()["selected"] == data["selected"] and restored()
         click(*NAV["nodes"])
-        click(798, 164)
-        click(798, 164)
+        delete_row(1)
         assert len(read()["nodes"]) == 2
-        click(*NAV["feeds"])
-        click(798, 164)
-        click(798, 164)
+        delete_row(1)  # The remaining manual node has no header.
         assert len(read()["nodes"]) == 1 and not read()["feeds"]
         click(*NAV["home"])
         click(*SYSTEM_PROXY)
@@ -254,27 +275,30 @@ def run(args, lab, server):
         # A mismatched TLS name makes it possible to verify that deletion
         # actually restores the first node's forwarding, not just its row.
         click(*NAV["nodes"])
-        paste(lab.link(sni="wrong.test.invalid"))
+        # The surviving manual node keeps its batch ID. A duplicate plus
+        # one new node adds only one row, with no header above either row.
+        import_file(win, manual_nodes[1]["link"] + "\n" + lab.link(sni="wrong.test.invalid"))
         wait_for(lambda: len(read()["nodes"]) == 2, "Missing alternate node")
         assert read()["selected"] == data["selected"]
-        click(732, 210)
+        nodes = read()["nodes"]
+        assert nodes[0]["batch"] == manual_nodes[1]["batch"]
+        assert "batch" not in nodes[1]
+        click(SWITCH_X, library_row(1))
         wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Switch failed")
         wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
         lab.check(allowed=False)
-        click(798, 210)
-        click(798, 210)
+        delete_row(1)
         wait_for(lambda: len(read()["nodes"]) == 1 and read()["selected"] == data["selected"],
                  "Deleting the active node did not select the remaining node")
         wait_for(lambda: listening(lab.http_port) and manual(), "Fallback lost the system proxy")
         lab.check()
-        click(798, 164)
-        click(798, 164)
+        delete_row(0)
         wait_for(lambda: not read()["nodes"] and read()["selected"] is None,
                  "Deleting the last node left a selection")
         wait_for(lambda: not listening(lab.http_port) and not listening(lab.socks_port) and restored(),
                  "Deleting the last node did not release both ports and restore the system proxy")
         lab.assert_stopped()
-        paste(link + "#重新导入")
+        import_file(win, link + "#重新导入")
         local_only()
         exit_client(gui, crash=True)
         print("PASS active node fallback, last node cleanup and local-only restart on import")
@@ -283,26 +307,55 @@ def run(args, lab, server):
     env["XDG_CONFIG_HOME"] = str(lab.directory / "feed-only")
     profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi/profiles.v1"
     profile.parent.mkdir(parents=True, exist_ok=True)
-    profile.with_name("settings.json").write_text(json.dumps({"auto_check_updates": False}))
+    profile.with_name("settings.json").write_text(json.dumps({"auto_check_updates": False, "theme": "light"}))
     with process(argv, env) as gui:
         win = open_ui(gui)
-        click(*NAV["feeds"])
-        paste(feed)
+        click(*NAV["nodes"])
+        subscribe(feed)
         wait_for(lambda: listening(lab.http_port), "First subscription did not start the proxy")
+        assert read()["feeds"][0]["url"] == feed
+        from Xlib import display
+        dpy = display.Display()
+        try:
+            window = dpy.create_resource_object("window", int(win))
+            wait_for(lambda: node_highlighted(window, library_row(1)),
+                     "Single-node subscription should keep its group header")
+            click(225, library_row(0))
+            wait_for(lambda: not node_highlighted(window, library_row(1)),
+                     "Single-node subscription did not collapse")
+            click(225, library_row(0))
+            wait_for(lambda: node_highlighted(window, library_row(1)),
+                     "Single-node subscription did not expand")
+        finally:
+            dpy.close()
         lab.check()
         assert pref("", "mode") == "'none'"
-        print("PASS automatic startup from first subscription")
+        print("PASS subscription dialog from the empty Nodes page and automatic startup")
 
-        # Give each loopback subscription a distinct URL and scroll to the end.
-        for count in range(2, 13):
-            paste(f"{feed}&n={count}")
+        delete_row(1)
+        wait_for(lambda: not read()["nodes"] and len(read()["feeds"]) == 1
+                 and not listening(lab.http_port), "Last node removal lost the subscription")
+        click(607, library_row(0))
+        wait_for(lambda: len(read()["nodes"]) == 1 and listening(lab.http_port),
+                 "Could not refresh an empty subscription")
+        lab.check()
+        print("PASS refreshing an empty subscription restores its node and local proxy")
+
+        # Six one-node subscriptions fill twelve rows, including their headers.
+        for count in range(2, 7):
+            subscribe(f"{feed}&n={count}")
             wait_for(lambda: len(read()["feeds"]) == count, "Missing loopback subscription")
+            if count == 2:
+                before = server.hits
+                click(751, library_row(0))
+                click(650, library_row(0) + 36)  # More → refresh all subscriptions.
+                wait_for(lambda: server.hits == before + 2, "Refresh all did not reach both feeds")
         feeds = read()["feeds"]
         xdo("mousemove", "--window", win, "390", "374")
         xdo("click", "--repeat", "12", "5")
         time.sleep(0.4)
-        click(798, 600)
-        click(798, 600)
+        click(798, 554)  # Header immediately above the last node.
+        click(798, 554)
         wait_for(lambda: read()["feeds"] == feeds[:-1], "Wheel scroll did not reach the last feed")
         lab.check()
         print("PASS mouse wheel scrolling and deleting the last subscription")
@@ -326,7 +379,8 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            run(args, lab, server)
+            with file_chooser(lab.directory) as import_file:
+                run(args, lab, server, import_file)
         finally:
             server.shutdown()
             thread.join(timeout=2)

@@ -64,7 +64,7 @@ impl Ports {
         let core = engine::Core::from_config(&config);
         let binary = core.resolve()?;
         // Only the local stdio caller can select an isolated CA. Never accept
-        // trust material from a subscription or from the clipboard.
+        // trust material from a subscription or an imported node.
         if let Some(path) = ca {
             ensure!(
                 config["outbounds"][0]["streamSettings"]["security"] == "tls"
@@ -198,7 +198,7 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            _ => bail!("未知选项。请通过剪贴板或 --stdio 导入节点。"),
+            _ => bail!("未知选项。请通过节点页或 --stdio 导入节点。"),
         }
     }
     ensure!(ports.http != ports.socks, "SOCKS5 和 HTTP 端口不能相同");

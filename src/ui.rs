@@ -1,5 +1,7 @@
 mod actions;
 mod checks;
+mod form;
+mod groups;
 #[cfg(windows)]
 mod mica;
 mod updates;
@@ -73,7 +75,9 @@ struct Extra {
     language: Option<Entity<SelectState<Vec<LanguageChoice>>>>,
     update_channel: Option<Entity<SelectState<Vec<UpdateChannel>>>>,
     fields: Vec<Entity<InputState>>,
-    visible: Vec<usize>,
+    nodes: groups::NodeList,
+    add_menu: bool,
+    dialog: Option<view::AddDialog>,
     query: String,
     sort: usize,
     mode: Mode,
@@ -149,7 +153,6 @@ const SETTINGS_SEARCH: usize = 6;
 use crate::{
     Ports,
     catalog::{self, Catalog, Id, ThemeChoice, UpdateChannel},
-    node,
     service::{Command, Event, ProxyMode, Service},
     store::{self, Store},
     subscription,
@@ -239,7 +242,6 @@ struct Dashboard {
     tray: Option<Tray>,
     state: State,
     focus: FocusHandle,
-    feeds: bool,
     list_scroll: UniformListScrollHandle,
     pending_delete: Option<Id>,
     fetching: bool,
@@ -435,7 +437,6 @@ impl Dashboard {
             tray,
             state: State::Idle,
             focus,
-            feeds: false,
             list_scroll: UniformListScrollHandle::new(),
             pending_delete: None,
             fetching: false,
@@ -541,116 +542,33 @@ impl Dashboard {
             }
         }
     }
-    fn total(&self) -> usize {
-        if self.feeds {
-            self.store.data.feeds.len()
-        } else {
-            self.extra.visible.len()
-        }
-    }
-    fn selected_index(&self) -> Option<usize> {
-        self.extra
-            .visible
-            .iter()
-            .position(|&i| Some(self.store.data.nodes[i].id) == self.store.data.selected)
-    }
     fn reveal(&mut self) {
-        self.feeds = false;
-        self.list_scroll
-            .scroll_to_item(self.selected_index().unwrap_or(0), ScrollStrategy::Nearest);
+        self.list_scroll.scroll_to_item(
+            self.extra.nodes.selected_row(&self.store.data),
+            ScrollStrategy::Nearest,
+        );
         self.pending_delete = None;
-    }
-    fn toggle_tab(&mut self, feeds: bool) {
-        self.pending_delete = None;
-        if feeds {
-            self.feeds = true;
-            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        } else {
-            self.reveal();
-        }
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        self.pending_delete = None;
-        let result = (|| -> Result<()> {
-            let item = cx.read_from_clipboard().context(tr(
-                "剪贴板为空",
-                "The clipboard is empty.",
-                "クリップボードは空です。",
-                "클립보드가 비어 있습니다.",
-            ))?;
-            if !self.feeds
-                && let Some(bytes) = item.entries().iter().find_map(|e| {
-                    if let ClipboardEntry::Image(img) = e {
-                        Some(img.bytes.clone())
-                    } else {
-                        None
-                    }
-                })
-            {
-                self.import_links(
-                    move || transfer::qr(&bytes),
-                    || {
-                        tr(
-                            "未找到支持的二维码。",
-                            "No supported QR code found.",
-                            "対応する QR コードが見つかりません。",
-                            "지원되는 QR 코드를 찾을 수 없습니다.",
-                        )
-                    },
-                    cx,
-                );
-                return Ok(());
-            }
-            let text = item.text().context(tr(
-                "剪贴板里没有文本",
-                "No text in clipboard",
-                "クリップボードにテキストがありません。",
-                "클립보드에 텍스트가 없습니다.",
-            ))?;
-            let text = text.trim();
-            if self.feeds {
-                ensure!(
-                    !self.fetching,
-                    tr(
-                        "正在更新，请稍后再试",
-                        "Wait for the current refresh.",
-                        "更新完了後にもう一度お試しください。",
-                        "업데이트가 끝나면 다시 시도하세요.",
-                    )
-                );
-                subscription::validate(text).context(tr(
-                    "请检查订阅地址，远程订阅需使用 HTTPS。",
-                    "Check the subscription URL. Remote subscriptions require HTTPS.",
-                    "サブスクリプション URL を確認してください。リモート接続には HTTPS が必要です。",
-                    "구독 주소를 확인하세요. 원격 구독에는 HTTPS가 필요합니다.",
-                ))?;
-                self.download(vec![text.to_owned()], cx);
-            } else {
-                let links = if !text.contains('\n') && text.contains("://") {
-                    node::parse(text).context(Self::invalid_node())?;
-                    vec![text.to_owned()]
-                } else {
-                    subscription::parse_body(text.as_bytes())
-                        .context(tr(
-                            "请复制支持的节点链接，订阅地址请在订阅页粘贴",
-                            "Copy a supported node link. Paste subscription URLs in Feeds.",
-                            "対応するノードリンクをコピーしてください。購読 URL は購読画面に貼り付けてください。",
-                            "지원되는 노드 링크를 복사하세요. 구독 주소는 구독 화면에 붙여 넣으세요.",
-                        ))?
-                };
-                self.add_links(links)?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            if let Some(cause) = e.chain().nth(1) {
-                self.fail_with(e.to_string(), cause);
-            } else {
-                self.fail(e.to_string());
-            }
-        }
-        cx.notify();
+    fn add_feed(&mut self, url: &str, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            !self.fetching,
+            tr(
+                "正在更新，请稍后再试",
+                "Wait for the current refresh.",
+                "更新完了後にもう一度お試しください。",
+                "업데이트가 끝나면 다시 시도하세요.",
+            )
+        );
+        subscription::validate(url).context(tr(
+            "请检查订阅地址，远程订阅需使用 HTTPS。",
+            "Check the subscription URL. Remote subscriptions require HTTPS.",
+            "購読 URL を確認してください。リモート接続には HTTPS が必要です。",
+            "구독 주소를 확인하세요. 원격 구독에는 HTTPS가 필요합니다.",
+        ))?;
+        self.download(vec![url.to_owned()], cx);
+        ensure!(self.fetching, "{}", self.message);
+        Ok(())
     }
 
     fn refresh_due(&mut self, cx: &mut Context<Self>) {
@@ -917,56 +835,6 @@ impl Dashboard {
         }
     }
 
-    fn invalid_node() -> &'static str {
-        tr(
-            "请检查节点链接是否完整以及协议是否受支持。",
-            "Check that the node link is complete and its protocol is supported.",
-            "ノードリンクに欠けている部分がなく、対応するプロトコルであることを確認してください。",
-            "노드 링크가 완전하고 지원되는 프로토콜인지 확인하세요.",
-        )
-    }
-
-    fn replace_selected(&mut self, cx: &mut Context<Self>) {
-        self.pending_delete = None;
-        if !self.can_edit_connection() {
-            return;
-        }
-        let Some(selected) = self.store.data.current() else {
-            return;
-        };
-        if selected.feed.is_some() {
-            return;
-        }
-        let Some(link) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.fail(tr(
-                "剪贴板里没有文本",
-                "No text in clipboard",
-                "クリップボードにテキストがありません。",
-                "클립보드에 텍스트가 없습니다.",
-            ));
-            return;
-        };
-        let link = link.trim();
-        if let Err(err) = node::parse(link) {
-            self.fail_with(Self::invalid_node(), err);
-            return;
-        }
-        let mut next = self.store.data.clone();
-        if let Some(entry) = next.nodes.iter_mut().find(|n| n.id == selected.id) {
-            entry.link = link.to_owned();
-            self.extra.scores.remove(&selected.id);
-            if self.commit(next) {
-                self.notice(tr(
-                    "已替换选中的手动节点。",
-                    "Replaced selected node.",
-                    "選択した手動追加ノードを置き換えました。",
-                    "선택한 수동 노드를 교체했습니다.",
-                ));
-                self.apply_connection(self.state.proxy_mode());
-            }
-        }
-    }
-
     fn select(&mut self, id: Id) {
         if !self.can_edit_connection() {
             return;
@@ -1010,7 +878,7 @@ impl Dashboard {
         }
         if self.pending_delete != Some(id) {
             self.pending_delete = Some(id);
-            self.notice(if self.feeds {
+            self.notice(if self.store.data.feed(id).is_some() {
                 tr(
                     "删除订阅也会移除它的所有节点。再次点击确认删除。",
                     "Click again to delete this feed and its nodes.",

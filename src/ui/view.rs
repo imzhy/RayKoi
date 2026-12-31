@@ -3,6 +3,8 @@ use crate::i18n::{Language, current};
 use controls::{rgb, *};
 use gpui_kit::component::{Icon, IconName, TitleBar, tooltip::Tooltip};
 
+mod add;
+pub(super) use add::AddDialog;
 mod controls;
 mod home;
 mod library;
@@ -41,9 +43,7 @@ impl Dashboard {
         screen: Screen,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let feeds = id == "feeds";
-        let selected =
-            self.extra.screen == screen && (screen != Screen::Library || self.feeds == feeds);
+        let selected = self.extra.screen == screen;
         let mut item = navigation_row(id, label, selected)
             .px(px(11.))
             .gap(px(11.))
@@ -57,11 +57,7 @@ impl Dashboard {
             ));
         }
         if screen == Screen::Library {
-            let n = if feeds {
-                self.store.data.feeds.len()
-            } else {
-                self.store.data.nodes.len()
-            };
+            let n = self.store.data.nodes.len();
             if n > 0 {
                 item = item
                     .child(div().flex_1())
@@ -69,8 +65,8 @@ impl Dashboard {
             }
         }
         item.on_click(cx.listener(move |v, _, w, cx| {
-            if screen == Screen::Library && (v.feeds != feeds || selected) {
-                v.toggle_tab(feeds);
+            if screen == Screen::Library && selected {
+                v.reveal();
             }
             v.screen(screen, w, cx);
             if screen == Screen::Preferences && v.extra.updates.has_update() {
@@ -218,13 +214,6 @@ impl Dashboard {
                 "nodes",
                 tr("节点", "Nodes", "ノード", "노드"),
                 IconName::Globe,
-                Screen::Library,
-                cx,
-            ))
-            .child(self.nav_item(
-                "feeds",
-                tr("订阅", "Feeds", "購読", "구독"),
-                IconName::Inbox,
                 Screen::Library,
                 cx,
             ))
@@ -530,6 +519,17 @@ impl Dashboard {
             }
             return;
         }
+        if self.extra.dialog.is_some() {
+            if key.key == "escape" {
+                self.close_dialog(window, cx);
+            }
+            return;
+        }
+        if self.extra.add_menu && key.key == "escape" {
+            self.extra.add_menu = false;
+            cx.notify();
+            return;
+        }
         if self.extra.screen == Screen::Preferences {
             self.settings_key(e, window, cx);
             return;
@@ -548,9 +548,10 @@ impl Dashboard {
         if self.extra.screen == Screen::Home
             && !e.is_held
             && key.modifiers.control
-            && (key.key == "v" || (key.key == "f" && !self.store.data.nodes.is_empty()))
+            && key.key == "f"
+            && !self.store.data.nodes.is_empty()
         {
-            self.toggle_tab(false);
+            self.reveal();
             self.screen(Screen::Library, window, cx);
         }
         if self.extra.screen != Screen::Library {
@@ -563,8 +564,7 @@ impl Dashboard {
             return;
         }
         match key.key.as_str() {
-            "v" if key.modifiers.control => self.paste(cx),
-            "f" if key.modifiers.control && !self.feeds && !self.store.data.nodes.is_empty() => {
+            "f" if key.modifiers.control && !self.store.data.nodes.is_empty() => {
                 window.focus(&self.extra.fields[SEARCH].read(cx).focus_handle(cx), cx);
             }
             "pageup" | "pagedown" => {
@@ -665,6 +665,7 @@ impl Render for Dashboard {
             .child(self.title_bar(window, cx))
             .child(self.main_panel(width, panel, cx))
             .child(self.footer(cx))
+            .children(self.extra.dialog.as_ref().map(|dialog| dialog.render(cx)))
             .children(countdown.map(|seconds| self.update_dialog(seconds, cx)))
     }
 }

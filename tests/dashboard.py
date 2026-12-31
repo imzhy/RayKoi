@@ -13,8 +13,8 @@ import time
 from Xlib import X, display
 
 from desktop import (
-    NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, THEME_OPTIONS, open_ui, settings_palette, switch_off,
-    wait_for, xdo,
+    NAV, PREFS, SWITCH_X, SYSTEM_PROXY, THEME_OPTIONS, add_action, file_chooser, library_row,
+    node_highlighted, open_ui, settings_palette, switch_off, wait_for, xdo,
 )
 from e2e import fixture, listening, process, timeout_handler
 
@@ -68,7 +68,9 @@ def run(args, lab):
     opener = lab.directory / "xdg-open"
     opener.write_text('#!/bin/sh\necho "$1" > "$HOME/opened-url"\n')
     opener.chmod(0o700)
-    env["PATH"] = str(lab.directory) + os.pathsep + env["PATH"]
+    # On WSL the URL opener tries Windows PowerShell before xdg-open.
+    # Keep it inside the private Linux test session.
+    env["PATH"] = str(lab.directory) + os.pathsep + os.defpath
     profile = root / "raykoi/profiles.v1"
     settings = profile.with_name("settings.json")
     # Keep the loopback fixture independent of GitHub and of future releases.
@@ -175,7 +177,7 @@ def run(args, lab):
 
     argv = [str(args.client.resolve()), "--socks-port", str(lab.socks_port),
             "--http-port", str(lab.http_port)]
-    with process(argv, env) as gui:
+    with file_chooser(lab.directory) as import_file, process(argv, env) as gui:
         win = open_ui(gui)
         wait_indicator(10, NAV["home"][1])
         shot("home")
@@ -193,8 +195,8 @@ def run(args, lab):
         assert proxy_mode() == b"'none'"
         print("PASS direct routing without any nodes")
         select(*NAV["nodes"])
-        paste(lab.link() + "\ntrojan://pass@localhost:443?security=tls#other")
-        assert len(read()["nodes"]) == 2
+        import_file(win, lab.link() + "\ntrojan://pass@localhost:443?security=tls#other")
+        wait_for(lambda: len(read()["nodes"]) == 2, "Initial batch import failed")
         selected = read()["nodes"][0]["id"]
         assert read()["selected"] == selected
         wait_running("Batch import stopped the local proxy")
@@ -406,43 +408,34 @@ def run(args, lab):
         assert list(traffic_dir.glob("*.json")) == [selected_path]
         print("PASS appearance, language, traffic and persistence")
         if args.qr:
-            with process(["xclip", "-quiet", "-selection", "clipboard", "-t", "image/png"], env) as clip:
-                clip.stdin.write(args.qr.read_bytes())
-                clip.stdin.close()
-                time.sleep(0.4)
-                xdo("key", "ctrl+v")
-                time.sleep(1.0)
-                shot("qr")
-                wait_for(lambda: len(read()["nodes"]) == 3, "Clipboard QR failed")
-                assert read()["selected"] == selected, "QR import replaced the active node"
-                lab.check()
-            print("PASS node import from clipboard QR")
+            import_file(win, args.qr.read_bytes())
+            wait_for(lambda: len(read()["nodes"]) == 3, "QR image import failed")
+            shot("qr")
+            assert "batch" not in read()["nodes"][2]
+            assert read()["selected"] == selected, "QR import replaced the active node"
+            lab.check()
+            print("PASS node import from QR image file")
         # Use distinct endpoints and reversed names to detect a stale index.
         before = len(read()["nodes"])
-        paste("\n".join(f"trojan://test@node-{i}.example:443?security=tls#Test-{i:02}"
-                        for i in range(12, 0, -1)))
-        wait_for(lambda: len(read()["nodes"]) == before + 12, "Batch paste failed")
-        assert read()["selected"] == selected, "Batch paste replaced the active node"
+        import_file(win, "\n".join(f"trojan://test@node-{i}.example:443?security=tls#Test-{i:02}"
+                                   for i in range(12, 0, -1)))
+        wait_for(lambda: len(read()["nodes"]) == before + 12, "Batch import failed")
+        assert read()["selected"] == selected, "Batch import replaced the active node"
         lab.check()
         nodes = read()["nodes"]
 
-        def expect_selection(index, offset=0):
-            x, y = SWITCH_FIRST
-            click(x, y + offset)
+        def expect_selection(index, y=library_row(1)):
+            click(SWITCH_X, y)
             wait_for(lambda: read()["selected"] == nodes[index]["id"],
                      f"Wrong selection, expected node {index}")
             wait_running(f"Switching to node {index} stopped the proxy")
-
-            def highlighted(window):
-                row = window.get_image(181, y + offset - 18, 640, 36, X.ZPixmap, 0xffffffff)
-                return row.data.count(bytes.fromhex("4a3223")) > 16000
-
-            wait_window(highlighted, "Running node is not highlighted in the dark theme")
+            wait_window(lambda w: node_highlighted(w, y, dark=True),
+                        "Running node is not highlighted in the dark theme")
 
         # At the end the 482 px viewport holds ten 46 px rows and a partial row.
         xdo("key", "Page_Down")
         time.sleep(0.4)
-        expect_selection(-10, offset=22)
+        expect_selection(-10, y=library_row(0) + 22)
         assert selected_history() != selected_path and not selected_history().exists()
         select(*NAV["traffic"])
         click(246, 219)
@@ -454,6 +447,14 @@ def run(args, lab):
         time.sleep(0.4)
         expect_selection(0)
         assert selected_history() == selected_path and traffic_saved()
+        click(225, library_row(0))
+        wait_window(lambda w: not node_highlighted(w, library_row(1), dark=True),
+                    "Group did not collapse")
+        assert read()["selected"] == selected
+        click(225, library_row(0))
+        wait_window(lambda w: node_highlighted(w, library_row(1), dark=True),
+                    "Group did not expand")
+        print("PASS collapsing and expanding the active group preserves selection")
         select(*NAV["home"])
         xdo("key", "ctrl+f")
         wait_indicator(10, NAV["nodes"][1])
@@ -464,7 +465,35 @@ def run(args, lab):
         expect_selection(-1)
         click(217, 125)
         expect_selection(before)
+        # A search with just one match still has its original batch header.
+        xdo("key", "ctrl+f", "ctrl+a")
+        xdo("type", "--delay", "60", "Test-01")
+        xdo("key", "Escape")
+        time.sleep(0.4)
+        expect_selection(-1)
         print("PASS continuous keyboard scrolling, search, sorting and restoring default order")
+        # Submitting the default VLESS form and switching to a password-based
+        # protocol must each produce one independent node, even with a search active.
+        for index, protocol in enumerate(("vless", "trojan"), start=1):
+            add_action(win, "node")
+            if protocol == "trojan":
+                click(263, 202)
+                click(272, 303)
+                click(240, 298)
+            paste(f"{protocol}.example")
+            if protocol == "vless":
+                click(245, 327)
+                paste("00112233-4455-4677-8899-aabbccddeeff")
+            else:
+                click(245, 360)
+                paste("test@pass")
+            xdo("key", "Return")
+            wait_for(lambda: len(read()["nodes"]) == len(nodes) + index,
+                     f"Could not add {protocol} from the node form")
+            added = read()["nodes"][-1]
+            assert added["link"].startswith(protocol + "://") and "batch" not in added
+            assert read()["selected"] == nodes[-1]["id"]
+        print("PASS manual VLESS and Trojan entry, protocol switching and input paste")
         assert gui.poll() is None
 
 

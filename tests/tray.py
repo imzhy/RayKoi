@@ -12,7 +12,7 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-from desktop import NAV, PREFS, SYSTEM_PROXY, open_ui, wait_for, xdo
+from desktop import NAV, PREFS, SYSTEM_PROXY, file_chooser, open_ui, wait_for, xdo
 from e2e import fixture, listening, process, timeout_handler
 
 WATCHER = "org.kde.StatusNotifierWatcher"
@@ -55,7 +55,7 @@ def run(args, lab):
                XDG_RUNTIME_DIR=str(lab.directory), XDG_CURRENT_DESKTOP="GNOME", GSETTINGS_BACKEND="keyfile")
     argv = [str(args.client.resolve()), "--socks-port", str(lab.socks_port),
             "--http-port", str(lab.http_port)]
-    with process(argv, env) as gui:
+    with file_chooser(lab.directory) as import_file, process(argv, env) as gui:
         def until(predicate, message):
             def poll():
                 context = GLib.MainContext.default()
@@ -106,14 +106,11 @@ def run(args, lab):
 
         until(lambda: state(False), "Unexpected initial tray state")
         win = open_ui(gui)
-        with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clipboard:
-            clipboard.stdin.write(lab.link().encode())
-            clipboard.stdin.close()
-            time.sleep(0.6)
-            xdo("key", "ctrl+v")
-            profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi" / "profiles.v1"
-            until(lambda: profile.exists() and json.loads(profile.read_text())["nodes"],
-                  "No pasted node before testing tray actions")
+        window_click(*NAV["nodes"])
+        import_file(win, lab.link())
+        profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi" / "profiles.v1"
+        until(lambda: profile.exists() and json.loads(profile.read_text())["nodes"],
+              "No imported node before testing tray actions")
         until(lambda: state(True), "Tray did not reflect automatic startup")
         assert proxy_mode() == b"'none'"
         # Private keyfile backend only. Quit while connected must also restore it.

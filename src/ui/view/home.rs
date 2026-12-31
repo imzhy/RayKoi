@@ -94,25 +94,14 @@ impl Dashboard {
             .child(glyph(IconName::ChevronRight, 14., ACCENT))
             .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Traffic, w, cx)));
         if self.store.data.nodes.is_empty() && !self.can_run() {
-            for (id, label, feeds) in [
-                (
-                    "add-nodes",
+            summary = summary.child(
+                button(
                     tr("添加节点", "Add nodes", "ノードを追加", "노드 추가"),
-                    false,
-                ),
-                (
-                    "add-feed",
-                    tr("添加订阅", "Add feed", "購読を追加", "구독 추가"),
                     true,
-                ),
-            ] {
-                summary = summary.child(button(label, !feeds).mr(px(10.)).id(id).on_click(
-                    cx.listener(move |v, _, w, cx| {
-                        v.toggle_tab(feeds);
-                        v.screen(Screen::Library, w, cx);
-                    }),
-                ));
-            }
+                )
+                .id("add-nodes")
+                .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Library, w, cx))),
+            );
             return summary.child(div().flex_1()).child(details);
         }
 

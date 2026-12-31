@@ -5,11 +5,13 @@ use super::{Verified, offline, portable, suffix_for};
 use crate::{Ports, store};
 use anyhow::{Context, Result, ensure};
 use std::{
-    env, fs,
+    env,
     io::{self, BufRead, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
 };
+#[cfg(windows)]
+use std::{fs, path::Path};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {

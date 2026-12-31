@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 mod v001_initial;
+mod v002_node_batches;
 
 use super::{LIMIT, settings, stage};
 use crate::catalog::Catalog;
@@ -39,12 +40,20 @@ struct Migration {
 }
 
 // Append only. Each immutable source file owns its schema defaults.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    description: "initial",
-    source: include_str!("migrations/v001_initial.rs"),
-    apply: v001_initial::apply,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        description: "initial",
+        source: include_str!("migrations/v001_initial.rs"),
+        apply: v001_initial::apply,
+    },
+    Migration {
+        version: 2,
+        description: "node batches",
+        source: include_str!("migrations/v002_node_batches.rs"),
+        apply: v002_node_batches::apply,
+    },
+];
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

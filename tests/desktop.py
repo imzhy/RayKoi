@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Run under a private Xvfb display. Never reads or writes the desktop clipboard."""
+"""Run with dbus-run-session and a private Xvfb display."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess as sp
+import sys
 import time
 from e2e import fixture, listening, process, timeout_handler
 
 # Client coordinates at the default 860 × 704 X11 window size. Navigation
 # stays in the same place when the app language or tray availability changes.
 NAV = {
-    "home": (76, 66), "nodes": (76, 104), "feeds": (76, 142), "routes": (76, 180),
-    "traffic": (76, 218), "logs": (76, 256), "prefs": (76, 644),
+    "home": (76, 66), "nodes": (76, 104), "routes": (76, 142),
+    "traffic": (76, 180), "logs": (76, 218), "prefs": (76, 644),
 }
 PREFS = {
     "search": (260, 79), "appearance": (255, 121), "configuration": (255, 235),
@@ -21,8 +24,20 @@ PREFS = {
     "proxy": (799, 499), "tun": (799, 569), "reload": (780, 127),
 }
 THEME_OPTIONS = {"system": (760, 168), "light": (760, 199), "dark": (760, 229)}
-SWITCH_FIRST = (732, 164)
+SWITCH_X = 732
 SYSTEM_PROXY = (807, 81)  # Right side of the connection header on Home.
+
+
+def library_row(index):
+    """Center Y of a fully visible row, counting group headers as rows."""
+    return 164 + 46 * index
+
+
+def node_highlighted(window, y, dark=False):
+    from Xlib import X
+    row = window.get_image(181, y - 18, 640, 36, X.ZPixmap, 0xffffffff)
+    color = bytes.fromhex("4a3223" if dark else "fdf4ef")
+    return row.data.count(color) > 16000
 
 
 def has_logo(image, left=0, top=0):
@@ -54,6 +69,34 @@ def wait_for(test, message, deadline_seconds=10):
 
 def xdo(*args):
     return sp.check_output(["xdotool", *args], timeout=5, text=True).strip()
+
+
+def add_action(win, action):
+    y = {"node": "122", "import": "156", "subscribe": "190"}[action]
+    xdo("mousemove", "--window", win, "807", "79")  # Hover over + without clicking.
+    time.sleep(0.4)
+    xdo("mousemove", "--window", win, "770", y)
+    time.sleep(0.15)
+    xdo("click", "1")
+    xdo("mousemove", "--window", win, "5", "340")
+    time.sleep(0.4)
+
+
+@contextmanager
+def file_chooser(directory):
+    # Own the private bus name before the client starts. The portal runs
+    # separately so waits in these scripts cannot block its D-Bus replies.
+    path = directory / "node import.txt"
+    cmd = [sys.executable, str(Path(__file__).with_name("file_chooser.py")), str(path)]
+    with process(cmd, os.environ, sp.PIPE) as portal:
+        if not select.select([portal.stdout], [], [], 5)[0] or portal.stdout.readline() != b"ready\n":
+            raise RuntimeError("Cannot start the file chooser. Run inside dbus-run-session.")
+
+        def import_file(win, content):
+            path.write_bytes(content.encode() if isinstance(content, str) else content)
+            add_action(win, "import")
+
+        yield import_file
 
 
 def settings_palette(window, dark):
@@ -108,7 +151,7 @@ def run(args, lab):
             raise RuntimeError("Default ports are already in use")
     else:
         argv.extend(["--http-port", str(lab.http_port), "--socks-port", str(lab.socks_port)])
-    with process(argv, env) as gui:
+    with file_chooser(lab.directory) as import_file, process(argv, env) as gui:
         win = open_ui(gui)
 
         def screenshot(label):
@@ -135,15 +178,23 @@ def run(args, lab):
             return listening(lab.socks_port) and listening(lab.http_port)
 
         screenshot("empty")
+        link = lab.link().split("#")[0] + "#本地联调"
         with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clipboard:
-            clipboard.stdin.write((lab.link().split("#")[0]+"#本地联调").encode())
+            clipboard.stdin.write(link.encode())
             clipboard.stdin.close()
             time.sleep(0.2)
-            xdo("key", "ctrl+v")
+            for page in ("home", "nodes"):
+                click(*NAV[page])
+                xdo("key", "ctrl+v")
+                time.sleep(0.5)
+                assert not started() and not (lab.directory / "config/raykoi/profiles.v1").exists(), (
+                    f"Ctrl+V unexpectedly imported a node from {page}")
+            print("PASS Ctrl+V outside an input leaves the node library empty")
+            import_file(win, link)
             wait_for(started, "The first imported node did not launch Xray")
             lab.check()
             screenshot("active")
-            print("PASS clipboard import, automatic startup and both proxy protocols")
+            print("PASS file import, automatic startup and both proxy protocols")
             click(580, 688)
             copied = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=4)
             if copied != f"socks5h://127.0.0.1:{lab.socks_port}".encode():
