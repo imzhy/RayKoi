@@ -1,0 +1,2 @@
+// GPUI loads icon ID 1 when registering the main window class.
+1 ICON "raykoi.ico"
