@@ -1,5 +1,7 @@
 # RayKoi
 
+**[0.4.1 Alpha](https://github.com/imzhy/RayKoi/releases/tag/v0.4.1-alpha)** 是预发布版，供手动下载测试。应用内的更新检查只提示正式版。
+
 RayKoi 是面向 Windows 和 Linux 的开源双内核桌面客户端，集成 [Xray-core](https://github.com/XTLS/Xray-core) 和 [sing-box](https://github.com/SagerNet/sing-box)，使用 Rust 和 GPUI Kit 开发。界面默认跟随系统，支持简体中文、英语、日语和韩语。可在设置页切换语言，或直接编辑 [settings.json](docs/usage.md#编辑配置文件)。
 
 - 从剪贴板、文件或订阅导入 VLESS、VMess、Trojan、Shadowsocks、TUIC v5 和 Hysteria2 节点，支持识别二维码、测速和切换节点。
@@ -8,6 +10,7 @@ RayKoi 是面向 Windows 和 Linux 的开源双内核桌面客户端，集成 [X
 - 按域名、IP 或网段分流，可单独指定直连域名使用的 DNS。
 - 查看当前节点最近 3 分钟的实时速度，以及最近一个月按日期、应用和目标站点汇总的代理流量。普通代理和 TUN 都排除直连流量。
 - 在本机管理节点和订阅，支持定时刷新订阅。
+- 在 **设置 → 软件更新** 检查 [GitHub 正式版](https://github.com/imzhy/RayKoi/releases)，确认后下载并校验对应的更新包。[升级说明](docs/usage.md#软件更新)
 
 [使用指南](docs/usage.md) · [协议支持](docs/protocols.md) · [Linux 桌面代理](docs/kde.md) · [TUN](docs/tun.md) · [构建与测试](docs/development.md)
 
@@ -25,22 +28,22 @@ Linux 发布包以 glibc 2.31 为基线，还需要系统提供桌面运行库�
 
 **Windows**　运行 `RayKoi-<版本>-windows-x64-setup.exe`，或把 ZIP 完整解压后打开 `raykoi.exe`。两种方式共用当前用户的配置。
 
-**Ubuntu**　以下命令以 0.4.0 为例，请按实际版本替换文件名。
+**Ubuntu**　以下命令以 0.4.1-alpha 为例，请按实际版本替换文件名。
 
 ```bash
-sudo apt install ./RayKoi-0.4.0-linux-x64.deb
+sudo apt install ./RayKoi-0.4.1-alpha-linux-x64.deb
 raykoi
 ```
 
 **其他 Linux 发行版**　将通用包完整解压到自己有写入权限的目录，以普通用户运行，无需安装 DEB。
 
 ```bash
-tar -xzf RayKoi-0.4.0-linux-x64.tar.gz
-cd RayKoi-0.4.0-linux-x64
+tar -xzf RayKoi-0.4.1-alpha-linux-x64.tar.gz
+cd RayKoi-0.4.1-alpha-linux-x64
 ./raykoi
 ```
 
-如提供 AppImage，先执行 `chmod +x RayKoi-0.4.0-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、sing-box、分流数据和运行库。
+如提供 AppImage，先执行 `chmod +x RayKoi-0.4.1-alpha-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、sing-box、分流数据和运行库。
 
 ## 第一次连接
 

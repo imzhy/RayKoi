@@ -2,6 +2,7 @@ mod actions;
 mod checks;
 #[cfg(windows)]
 mod mica;
+mod updates;
 mod view;
 use crate::{
     autostart,
@@ -66,6 +67,7 @@ struct SpeedSample {
 struct Extra {
     screen: Screen,
     settings: SettingsView,
+    updates: updates::Updates,
     mica: bool,
     theme: Option<Entity<SelectState<Vec<ThemeChoice>>>>,
     language: Option<Entity<SelectState<Vec<LanguageChoice>>>>,
@@ -372,12 +374,26 @@ impl Dashboard {
             }
         })
         .detach();
+        // Let the selected connection start before contacting GitHub.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            let _ = this.update(cx, |v, cx| v.auto_check_updates(cx));
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
-                if this.update(cx, |v, cx| v.refresh_due(cx)).is_err() {
+                if this
+                    .update(cx, |v, cx| {
+                        v.refresh_due(cx);
+                        v.auto_check_updates(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }

@@ -5534,7 +5534,7 @@ dependencies = [
 
 [[package]]
 name = "raykoi"
-version = "0.4.0"
+version = "0.4.1-alpha"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5550,6 +5550,7 @@ dependencies = [
  "reqwest",
  "rqrr",
  "rust-embed",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

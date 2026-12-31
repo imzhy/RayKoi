@@ -54,7 +54,11 @@ pub enum ThemeChoice {
     Dark,
 }
 
-#[derive(Default, Serialize, Deserialize, Clone)]
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Catalog {
     next: Id,
     pub selected: Option<Id>,
@@ -65,6 +69,8 @@ pub struct Catalog {
     #[serde(rename = "auto_proxy", skip_deserializing)]
     legacy_auto_proxy: bool,
     pub auto_refresh: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     // Preserve existing labels for older clients that read the same profile.
     #[serde(rename = "groups")]
     legacy_groups: HashMap<Id, String>,
@@ -74,6 +80,25 @@ pub struct Catalog {
     #[serde(default)]
     pub theme: ThemeChoice,
     pub minimize: bool,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            selected: None,
+            nodes: Vec::new(),
+            feeds: Vec::new(),
+            legacy_auto_proxy: false,
+            auto_refresh: false,
+            auto_check_updates: default_auto_check_updates(),
+            legacy_groups: HashMap::new(),
+            rules: Default::default(),
+            language: Default::default(),
+            theme: Default::default(),
+            minimize: false,
+        }
+    }
 }
 
 pub(crate) fn identity(link: &str) -> &str {
@@ -242,6 +267,18 @@ mod tests {
         let restored: Catalog = serde_json::from_value(saved)?;
         assert_eq!(restored.selected, db.selected);
         assert_eq!(serde_json::to_value(&restored)?["auto_proxy"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn old_profiles_enable_update_checks() -> Result<()> {
+        let mut saved = serde_json::to_value(Catalog::default())?;
+        saved.as_object_mut().unwrap().remove("auto_check_updates");
+        let mut restored: Catalog = serde_json::from_value(saved)?;
+        assert!(restored.auto_check_updates);
+        restored.auto_check_updates = false;
+        let saved = serde_json::to_value(restored)?;
+        assert!(!serde_json::from_value::<Catalog>(saved)?.auto_check_updates);
         Ok(())
     }
 

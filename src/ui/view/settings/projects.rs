@@ -120,12 +120,23 @@ pub(super) fn items() -> Vec<Setting> {
             Globe,
             "reqwest",
             tr(
-                "订阅更新与测速",
-                "Feed updates and speed tests",
-                "購読の更新と速度テスト",
-                "구독 업데이트 및 속도 테스트",
+                "更新、订阅与测速",
+                "Updates, feeds and speed tests",
+                "更新、購読と速度テスト",
+                "업데이트, 구독 및 속도 테스트",
             ),
             "https://github.com/seanmonstar/reqwest",
+        ),
+        project(
+            FileText,
+            "semver",
+            tr(
+                "版本比较",
+                "Version comparison",
+                "バージョン比較",
+                "버전 비교",
+            ),
+            "https://github.com/dtolnay/semver",
         ),
         project(
             Globe,

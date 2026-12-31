@@ -125,10 +125,12 @@ def linux(work, version, *, deb, appimage):
 
 def build_deb(root, version, deb):
     libc = ".".join(map(str, LINUX_GLIBC))
+    # dpkg sorts 0.4.1~alpha before 0.4.1. Keep the SemVer spelling in asset names.
+    deb_version = version.replace("-", "~", 1)
     size = sum((p.stat().st_size + 1023) // 1024 for p in root.rglob("*")
                if not p.is_symlink() and p.is_file())
     write(root / "DEBIAN/control", f"""Package: raykoi
-Version: {version}
+Version: {deb_version}
 Architecture: amd64
 Section: net
 Priority: optional
@@ -190,7 +192,10 @@ def windows(work, version):
     for folder in sorted(dirs, reverse=True):
         remove.append(f'RMDir "$INSTDIR\\{folder}"')
     size = sum((payload / path).stat().st_size for path in files) // 1024
-    script = (NSI.replace("@VERSION@", version).replace("@SIZE@", str(size))
+    # The fixed Windows resource requires four numbers, even for a prerelease.
+    numeric = version.partition("-")[0] + ".0"
+    script = (NSI.replace("@VERSION@", version).replace("@NUMERIC_VERSION@", numeric)
+              .replace("@SIZE@", str(size))
               .replace("@FILES@", "\n".join(install)).replace("@DELETE@", "\n".join(remove)))
     write(work / "setup.nsi", script.encode("utf-8-sig"))
     subprocess.run(["makensis", "-V2", "setup.nsi"], cwd=work, check=True, stdout=sys.stderr)
@@ -214,19 +219,25 @@ OutFile "RayKoi-@VERSION@-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\RayKoi"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 16
-VIProductVersion "@VERSION@.0"
+VIProductVersion "@NUMERIC_VERSION@"
 VIAddVersionKey "ProductName" "RayKoi"
+VIAddVersionKey "ProductVersion" "@VERSION@"
 VIAddVersionKey "FileDescription" "RayKoi Setup"
 VIAddVersionKey "FileVersion" "@VERSION@"
 VIAddVersionKey "LegalCopyright" "RayKoi contributors"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\raykoi.exe"
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
+
+LangString CloseRayKoi ${LANG_SIMPCHINESE} "请先从系统托盘退出 RayKoi，等待代理停止后重试。"
+LangString CloseRayKoi ${LANG_ENGLISH} "Quit RayKoi from the system tray and wait for the proxy to stop, then retry."
 
 Section "RayKoi"
   SetShellVarContext current
@@ -244,6 +255,16 @@ conflict:
   MessageBox MB_ICONSTOP "RayKoi installation path already in use: $INSTDIR" /SD IDOK
   Abort
 ready:
+  ; The updater may still be restoring the system proxy or stopping TUN.
+  ; Check for a locked executable before overwriting any payload file.
+  IfFileExists "$INSTDIR\raykoi.exe" 0 install_files
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\raykoi.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r1'
+  StrCmp $1 -1 0 unlocked
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(CloseRayKoi)" /SD IDCANCEL IDRETRY ready
+  Abort
+unlocked:
+  System::Call 'kernel32::CloseHandle(p r1)'
+install_files:
   SetOverwrite on
 @FILES@
   SetOutPath "$INSTDIR"
@@ -311,8 +332,8 @@ def main():
     args = parser.parse_args()
     if args.appimage and args.only in ("windows", "appimage"):
         parser.error("--appimage is for adding an AppImage to a DEB build")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
-        parser.error("expected a version such as 0.3.1")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-alpha)?", args.version):
+        parser.error("expected a version such as 0.4.1 or 0.4.1-alpha")
     # Stage on a native Linux filesystem even if dist is a host bind mount.
     # Only copy finished artifacts back to the shared directory.
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=DIST) as stage:

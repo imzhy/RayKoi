@@ -5,7 +5,8 @@ param(
     [ValidateSet('auto','11','10')][string]$ExpectedWindows = 'auto',
     [ValidateSet('auto','hardware','software','fallback')][string]$Renderer = 'auto',
     [ValidateSet('auto','mica','gradient')][string]$ExpectedBackdrop = 'auto',
-    [switch]$Traffic
+    [switch]$Traffic,
+    [switch]$Updates
 )
 
 $ErrorActionPreference = 'Stop'
@@ -300,6 +301,21 @@ try {
 
     $settingsFile = Join-Path $scratch.FullName 'RayKoi/settings.json'
     Assert-RayKoiTheme 'system'
+    if ($Updates) {
+        [RayKoiTrayWindowTest]::Click($window, 76, -60) # Preferences
+        Start-Sleep -Milliseconds 300
+        [RayKoiTrayWindowTest]::Click($window, 255, 273) # Software updates
+        Start-Sleep -Milliseconds 350
+        foreach ($enabled in @($false, $true)) {
+            [RayKoiTrayWindowTest]::Click($window, -61, 233)
+            Start-Sleep -Milliseconds 350
+            $saved = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
+            if (($saved.auto_check_updates -ne $false) -ne $enabled) {
+                throw "Expected automatic update checks to be $enabled"
+            }
+        }
+        Write-Output 'PASS software update navigation and saved automatic check preference'
+    }
     if ($ExpectedBackdrop -ne 'auto') {
         [RayKoiTrayWindowTest]::Click($window, 76, -60) # Preferences
         foreach ($choice in @(@('dark', 229), @('light', 199), @('system', 168))) {

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     language: LanguageChoice,
@@ -27,8 +27,21 @@ struct Settings {
     #[serde(rename = "auto_proxy", skip_serializing)]
     _old_auto_proxy: Option<bool>,
     auto_refresh: bool,
+    // Older clients reject unknown keys, so omit this preference at its default.
+    #[serde(skip_serializing_if = "is_true")]
+    auto_check_updates: bool,
     #[serde(deserialize_with = "EditableRules::deserialize")]
     rules: Rules,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_catalog(&Catalog::default())
+    }
 }
 
 // Partial rules are convenient for hand editing. Keep full profiles and the
@@ -54,6 +67,7 @@ impl Settings {
             minimize: data.minimize,
             _old_auto_proxy: None,
             auto_refresh: data.auto_refresh,
+            auto_check_updates: data.auto_check_updates,
             rules: data.rules.clone(),
         }
     }
@@ -127,6 +141,7 @@ impl Store {
         next.theme = settings.theme;
         next.minimize = settings.minimize;
         next.auto_refresh = settings.auto_refresh;
+        next.auto_check_updates = settings.auto_check_updates;
         next.rules = settings.rules;
         validate(&next)?;
         self.data = next;
@@ -194,6 +209,31 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn update_checks_default_on_and_respect_saved_and_reloaded_preferences() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let path = store.settings_path();
+        assert!(store.data.auto_check_updates);
+        assert!(!fs::read_to_string(&path)?.contains("auto_check_updates"));
+
+        let mut next = store.data.clone();
+        next.auto_check_updates = false;
+        store.commit(next)?;
+        drop(store);
+        assert!(fs::read_to_string(&path)?.contains("\"auto_check_updates\": false"));
+        let mut store = Store::open(dir.path())?;
+        assert!(!store.data.auto_check_updates);
+
+        fs::write(&path, r#"{"auto_refresh":true}"#)?;
+        store.reload_settings(|_| Ok(()))?;
+        assert!(store.data.auto_check_updates && store.data.auto_refresh);
+        fs::write(&path, r#"{"auto_check_updates":false}"#)?;
+        store.reload_settings(|_| Ok(()))?;
+        assert!(!store.data.auto_check_updates && !store.data.auto_refresh);
         Ok(())
     }
 
@@ -270,6 +310,7 @@ mod tests {
             r#"{"theme":"dark","language":"unknown"}"#,
             r#"{"theme":"dark","rules":{"dns":"not-an-ip"}}"#,
             r#"{"theme":"dark","auto_refrsh":true}"#,
+            r#"{"auto_check_updates":"false"}"#,
         ] {
             fs::write(&path, bad)?;
             assert!(store.reload_settings(|_| Ok(())).is_err());

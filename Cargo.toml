@@ -1,6 +1,6 @@
 [package]
 name = "raykoi"
-version = "0.4.0"
+version = "0.4.1-alpha"
 edition = "2024"
 description = "An open-source Xray desktop client for Windows and Linux"
 license = "Apache-2.0"
@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["desktop"]
 desktop = [
-    "dep:gpui-kit", "dep:async-channel", "dep:ksni", "dep:serde", "dep:tempfile",
+    "dep:gpui-kit", "dep:async-channel", "dep:ksni", "dep:serde", "dep:tempfile", "dep:semver",
     "dep:tokio", "dep:time", "dep:sha2", "dep:image", "dep:rqrr", "dep:ipnet",
     "dep:x11rb", "dep:raw-window-handle", "dep:rust-embed", "dep:reqwest", "dep:embed-resource",
 ]
@@ -36,6 +36,7 @@ ipnet = { version = "2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"], optional = true }
 rqrr = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive", "rc"], optional = true }
+semver = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 percent-encoding = "2"
 serde_json = "1"

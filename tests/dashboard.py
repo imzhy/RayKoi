@@ -70,6 +70,9 @@ def run(args, lab):
     env["PATH"] = str(lab.directory) + os.pathsep + env["PATH"]
     profile = root / "raykoi/profiles.v1"
     settings = profile.with_name("settings.json")
+    # Keep the loopback fixture independent of GitHub and of future releases.
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"auto_check_updates": False}))
     traffic_dir = profile.with_name("traffic.v3")
 
     def preferences():
@@ -271,6 +274,9 @@ def run(args, lab):
         xdo("key", "Escape")
         time.sleep(0.3)
         wait_indicator(10, NAV["prefs"][1])
+        click(*PREFS["software"])
+        wait_indicator(187, PREFS["software"][1])
+        shot("settings-software")
         click(*PREFS["open_source"])
         wait_indicator(187, PREFS["open_source"][1])
         shot("settings-open-source")

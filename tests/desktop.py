@@ -16,7 +16,7 @@ NAV = {
 }
 PREFS = {
     "search": (260, 79), "appearance": (255, 121), "configuration": (255, 235),
-    "open_source": (255, 273),
+    "software": (255, 273), "open_source": (255, 311),
     "theme": (760, 127), "language": (760, 197), "minimize": (799, 383),
     "proxy": (799, 499), "tun": (799, 569), "reload": (780, 127),
 }

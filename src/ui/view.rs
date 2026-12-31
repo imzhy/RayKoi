@@ -49,6 +49,13 @@ impl Dashboard {
             .gap(px(11.))
             .child(glyph(icon, 16., MUTED))
             .child(text(label, 14., INK));
+        if screen == Screen::Preferences && self.extra.updates.release.is_some() {
+            item = item.child(div().flex_1()).child(bold(
+                tr("有更新", "Update", "更新あり", "업데이트"),
+                12.,
+                ACCENT,
+            ));
+        }
         if screen == Screen::Library {
             let n = if feeds {
                 self.store.data.feeds.len()
@@ -66,6 +73,13 @@ impl Dashboard {
                 v.toggle_tab(feeds);
             }
             v.screen(screen, w, cx);
+            if screen == Screen::Preferences && v.extra.updates.release.is_some() {
+                v.extra.settings.anchor = Some(settings::UPDATE_SECTION);
+                v.extra
+                    .settings
+                    .scroll
+                    .scroll_to_top_of_item(settings::UPDATE_SECTION);
+            }
         }))
     }
 

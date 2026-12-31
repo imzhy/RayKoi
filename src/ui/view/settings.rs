@@ -2,9 +2,11 @@ use super::*;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 mod projects;
+mod software;
 
 const SCROLL_GUTTER: f32 = 14.;
 const CARD_INSET: f32 = 12.;
+pub(super) const UPDATE_SECTION: usize = 4;
 
 impl SelectItem for ThemeChoice {
     type Value = Self;
@@ -77,6 +79,7 @@ enum Control {
     Theme,
     Language,
     Toggle(Toggle, bool),
+    Update,
     Config,
     Project(&'static str),
     Manual,
@@ -86,6 +89,7 @@ enum Control {
 enum Toggle {
     Login,
     Tray,
+    AutoCheck,
     SystemProxy,
     Tun,
 }
@@ -194,7 +198,7 @@ fn toggle_switch(on: bool) -> Div {
 }
 
 impl Dashboard {
-    fn settings_sections(&self) -> [Section; 5] {
+    fn settings_sections(&self) -> [Section; 6] {
         let tray_hint = tr(
             "仅在托盘可用时生效，关闭窗口仍会退出。",
             "Requires a system tray. Closing the window still quits RayKoi.",
@@ -346,6 +350,7 @@ impl Dashboard {
                     Control::Config,
                 )],
             },
+            self.software_section(),
             Section {
                 title: tr("开源组件", "Open source", "オープンソース", "오픈 소스"),
                 icon: glyph(IconName::Heart, 16., MUTED).into_any_element(),
@@ -378,9 +383,13 @@ impl Dashboard {
                 ),
             },
             Toggle::Tun => self.toggle_proxy(ProxyMode::Tun),
-            Toggle::Tray => {
+            Toggle::Tray | Toggle::AutoCheck => {
                 let mut db = self.store.data.clone();
-                db.minimize = !on;
+                if matches!(toggle, Toggle::Tray) {
+                    db.minimize = !on;
+                } else {
+                    db.auto_check_updates = !on;
+                }
                 if self.commit(db) {
                     self.notice(tr(
                         "偏好设置已保存。",
@@ -394,9 +403,14 @@ impl Dashboard {
     }
 
     fn setting_card(&self, item: Setting, card_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let software = matches!(item.control, Control::Update);
         let info = column().flex_1().min_w(px(0.)).gap(px(1.));
         let title = text(item.title, 14., INK).whitespace_normal();
-        let description = text(item.description, 12., MUTED).whitespace_normal();
+        let description = if software {
+            self.update_status()
+        } else {
+            text(item.description, 12., MUTED).whitespace_normal()
+        };
         let info = if let Control::Project(url) = item.control {
             info.child(
                 row()
@@ -414,7 +428,7 @@ impl Dashboard {
             .gap(px(10.))
             .child(div().flex_none().size(px(19.)).child(item.icon))
             .child(info);
-        let stacked = card_width < 430. && matches!(item.control, Control::Config);
+        let stacked = software || (card_width < 430. && matches!(item.control, Control::Config));
         let card = if stacked {
             column().items_end().child(labels.w_full())
         } else {
@@ -432,6 +446,7 @@ impl Dashboard {
             .border_color(outline())
             .rounded(px(7.));
         let card = match item.control {
+            Control::Update => card.child(self.update_buttons(cx)),
             Control::Theme => card.children(
                 self.extra
                     .theme

@@ -38,6 +38,8 @@ mod tun;
 #[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]
+mod update;
+#[cfg(feature = "desktop")]
 mod watcher;
 
 use anyhow::{Context, Result, bail, ensure};
