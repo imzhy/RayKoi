@@ -133,15 +133,15 @@ with ExitStack() as stack:
         if sum(footer.convert("L").histogram()[:185]) < 35:
             return None
         bounds = (left, top, right, bottom)
-        if nav_selected(image, bounds, NAV["nodes"][1]) and has_logo(image, left, top):
+        if nav_selected(image, bounds, NAV["home"][1]) and has_logo(image, left, top):
             return bounds
 
     bounds = capture("home", home_view)
     left, top, right, bottom = bounds
-    tools_x, tools_y = NAV["tools"]
-    x, y = left + tools_x, top + tools_y
-    body = (left + 177, top + 113, right - 13, bottom - 33)
-    print("Native Wayland content", body, "Tools tab", x, y)
+    traffic_x, traffic_y = NAV["traffic"]
+    x, y = left + traffic_x, top + traffic_y
+    body = (left + 177, top + 49, right - 13, bottom - 33)
+    print("Native Wayland content", body, "Traffic tab", x, y)
     with Image.open(out / "home.png") as screen:
         home_body = screen.crop(body)
     if os.environ.get("RAYKOI_EXPECT_BUNDLED") == "1":
@@ -169,17 +169,17 @@ with ExitStack() as stack:
     xdo("mousemove_relative", "--", 1, 1)
     time.sleep(0.2)
     xdo("click", 1)
-    # Send a motion inside Weston to reset the hover color on Tools.
+    # Send a motion inside Weston to reset the hover color on Traffic.
     xdo("mousemove", x, y + 100)
 
-    def tools_view(image):
-        tools_body = image.crop(body)
-        changed = ImageChops.difference(home_body, tools_body).convert("L").histogram()
-        return (nav_selected(image, bounds, tools_y) and not nav_selected(image, bounds, NAV["nodes"][1])
+    def traffic_view(image):
+        traffic_body = image.crop(body)
+        changed = ImageChops.difference(home_body, traffic_body).convert("L").histogram()
+        return (nav_selected(image, bounds, traffic_y) and not nav_selected(image, bounds, NAV["home"][1])
                 and sum(changed[32:]) > 2000
-                and mask(tools_body, "#ffffff").histogram()[255] > 45000)
+                and mask(traffic_body, "#ffffff").histogram()[255] > 45000)
 
-    capture("tools", tools_view)
+    capture("traffic", traffic_view)
     # Weston delegates title controls to the application. Closing the window
     # must end RayKoi without simulating a process kill.
     xdo("mousemove", right - 23, top + 17)

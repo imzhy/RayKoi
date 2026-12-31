@@ -9,7 +9,7 @@ use crate::{
     monitor,
     probe::{self, Kind, Score},
     routing::{Mode, Rules},
-    transfer::{self, Import},
+    transfer,
 };
 use gpui_kit::component::{
     IndexPath, Theme, ThemeMode,
@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 enum Screen {
     #[default]
     Home,
-    Tools,
+    Library,
     Routes,
     Traffic,
     Logs,
@@ -34,6 +34,34 @@ struct SettingsView {
     anchor: Option<usize>,
     query: String,
 }
+
+const SPEED_WINDOW: Duration = Duration::from_secs(180);
+// A full segment and its next tangent, with a little allowance for sample jitter.
+const SPEED_DELAY: Duration = crate::service::SAMPLE_PERIOD
+    .saturating_mul(2)
+    .saturating_add(Duration::from_millis(250));
+const SPEED_MAX_GAP: Duration = crate::service::SAMPLE_PERIOD.saturating_mul(2);
+
+fn local_clock() -> time::Time {
+    monitor::local_now().time()
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TrafficTab {
+    #[default]
+    Daily,
+    Apps,
+    Sites,
+    Active,
+}
+
+#[derive(Clone, Copy)]
+struct SpeedSample {
+    at: Instant,
+    tx: u64,
+    rx: u64,
+}
+
 #[derive(Default)]
 struct Extra {
     screen: Screen,
@@ -47,33 +75,79 @@ struct Extra {
     sort: usize,
     mode: Mode,
     lan: bool,
-    tun: bool,
     #[cfg(target_os = "linux")]
     wayland: bool,
     autostart: bool,
-    history: bool,
+    traffic: TrafficTab,
+    traffic_day: Option<String>,
     offset: usize,
     logs: VecDeque<(String, bool)>,
     data: monitor::Snapshot,
+    speeds: VecDeque<SpeedSample>,
     scores: HashMap<Id, Score>,
     testing: Option<checks::RunningTest>,
-    transferring: bool,
-    pending: Option<Catalog>,
+    importing: bool,
 }
+
+impl Extra {
+    fn select_node(&mut self, node: Option<monitor::NodeKey>) {
+        if self.data.node == node {
+            return;
+        }
+        self.data = monitor::Snapshot::load(node);
+        self.speeds.clear();
+        self.traffic_day = None;
+        if self.screen == Screen::Traffic {
+            self.offset = 0;
+        }
+    }
+
+    fn record_traffic(&mut self, data: monitor::Snapshot, now: Instant) {
+        // A feed refresh may change the selection while the user keeps
+        // the previous connection running. Its samples belong to that node.
+        if self.data.node != data.node {
+            return;
+        }
+        // Retain two neighbours beyond the left edge for the cubic tangents.
+        let history = SPEED_WINDOW + SPEED_DELAY + SPEED_MAX_GAP * 2;
+        while self
+            .speeds
+            .front()
+            .is_some_and(|s| now.saturating_duration_since(s.at) > history)
+        {
+            self.speeds.pop_front();
+        }
+        self.speeds.push_back(SpeedSample {
+            at: now,
+            tx: data.tx,
+            rx: data.rx,
+        });
+        self.data = data;
+    }
+
+    fn reset_traffic(&mut self) {
+        self.speeds.clear();
+        self.data = monitor::Snapshot {
+            node: self.data.node,
+            history: std::mem::take(&mut self.data.history),
+            history_error: self.data.history_error,
+            ..Default::default()
+        };
+    }
+}
+
 const SEARCH: usize = 0;
-const GROUP: usize = 1;
-const PASSWORD: usize = 2;
-const DIRECT: usize = 3;
-const PROXY: usize = 4;
-const BLOCK: usize = 5;
-const DNS: usize = 6;
-const INTERNAL: usize = 7;
-const SETTINGS_SEARCH: usize = 8;
+const DIRECT: usize = 1;
+const PROXY: usize = 2;
+const BLOCK: usize = 3;
+const DNS: usize = 4;
+const INTERNAL: usize = 5;
+const SETTINGS_SEARCH: usize = 6;
 use crate::{
     Ports,
     catalog::{self, Catalog, Id, ThemeChoice},
     node,
-    service::{Command, Event, Service},
+    service::{Command, Event, ProxyMode, Service},
     store::{self, Store},
     subscription,
     tray::{self, Tray},
@@ -89,10 +163,68 @@ use std::{
 #[derive(PartialEq)]
 enum State {
     Idle,
-    Starting { system_proxy: bool },
-    Running { pid: u32, system_proxy: bool },
-    UpdatingSystemProxy(bool),
+    Starting { mode: ProxyMode },
+    Running { pid: u32, mode: ProxyMode },
+    UpdatingSystemProxy(ProxyMode),
     Stopping,
+}
+
+impl State {
+    fn proxy_mode(&self) -> ProxyMode {
+        match *self {
+            Self::Starting { mode }
+            | Self::Running { mode, .. }
+            | Self::UpdatingSystemProxy(mode) => mode,
+            Self::Idle | Self::Stopping => ProxyMode::Local,
+        }
+    }
+
+    fn toggle(&self, requested: ProxyMode) -> Option<Self> {
+        let current = match *self {
+            Self::Idle => return Some(Self::Starting { mode: requested }),
+            Self::Running { mode, .. } => mode,
+            _ => return None,
+        };
+        let mode = if current == requested {
+            ProxyMode::Local
+        } else {
+            requested
+        };
+        // Crossing the TUN boundary always replaces the core. Other switches
+        // only change desktop settings and keep active connections alive.
+        Some(if current == ProxyMode::Tun || mode == ProxyMode::Tun {
+            Self::Starting { mode }
+        } else {
+            Self::UpdatingSystemProxy(mode)
+        })
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::{ProxyMode::*, State};
+
+    #[test]
+    fn switches_are_mutually_exclusive_and_can_both_be_off() {
+        for (from, clicked, target, restart) in [
+            (Local, System, System, false),
+            (System, System, Local, false),
+            (Local, Tun, Tun, true),
+            (System, Tun, Tun, true),
+            (Tun, System, System, true),
+            (Tun, Tun, Local, true),
+        ] {
+            let next = State::Running { pid: 1, mode: from }
+                .toggle(clicked)
+                .unwrap();
+            assert_eq!(next.proxy_mode(), target);
+            assert_eq!(matches!(next, State::Starting { .. }), restart);
+            assert!(next.toggle(Tun).is_none());
+            assert!(next.toggle(System).is_none());
+        }
+        assert!(State::Stopping.toggle(Tun).is_none());
+        assert!(State::Stopping.toggle(System).is_none());
+    }
 }
 
 struct Dashboard {
@@ -111,7 +243,7 @@ struct Dashboard {
     retry_after: std::collections::HashMap<Id, u64>,
     message: String,
     error: bool,
-    active: Option<String>,
+    active: Option<catalog::Entry>,
     last_restart: Option<Instant>,
 }
 
@@ -136,14 +268,19 @@ impl Dashboard {
                 if this
                     .update(cx, |view, cx| {
                         match event {
-                            Event::Traffic(data) => {
-                                view.extra.data = data;
-                                cx.notify();
+                            Event::Traffic(data, sampled_at) => {
+                                // Ignore the previous engine's queued samples during a restart.
+                                if view.running() {
+                                    view.extra.record_traffic(data, sampled_at);
+                                    if matches!(view.extra.screen, Screen::Home | Screen::Traffic) {
+                                        cx.notify();
+                                    }
+                                }
                                 return;
                             }
-                            Event::Running { pid, system_proxy } => {
-                                view.state = State::Running { pid, system_proxy };
-                                view.notice(if system_proxy {
+                            Event::Running { pid, mode } => {
+                                view.state = State::Running { pid, mode };
+                                view.notice(if mode == ProxyMode::System {
                                     tr(
                                         "本地端口已就绪，系统代理已切换。",
                                         "Ready. System proxy enabled.",
@@ -160,7 +297,7 @@ impl Dashboard {
                                 });
                             }
                             Event::SystemProxyFailed { pid, error } => {
-                                view.state = State::Running { pid, system_proxy: false };
+                                view.state = State::Running { pid, mode: ProxyMode::Local };
                                 view.fail_with(
                                     tr(
                                         "系统代理切换失败，请检查系统设置。本地代理仍在运行。",
@@ -173,7 +310,8 @@ impl Dashboard {
                             }
                             Event::Stopped => {
                                 view.state = State::Idle;
-                                view.extra.data = monitor::Snapshot::load();
+                                view.extra.speeds.clear();
+                                view.extra.data = monitor::Snapshot::load(view.extra.data.node);
                                 view.active = None;
                                 view.notice(tr(
                                     "暂无节点，导入节点后将自动连接。",
@@ -186,16 +324,17 @@ impl Dashboard {
                             }
                             Event::Failed(err) => {
                                 let was_running = view.running();
+                                let was_tun = view.tun_enabled();
                                 view.state = State::Idle;
-                                view.extra.data = monitor::Snapshot::load();
+                                view.extra.speeds.clear();
+                                view.extra.data = monitor::Snapshot::load(view.extra.data.node);
                                 view.active = None;
-                                let was_tun = std::mem::take(&mut view.extra.tun);
                                 let message = if was_tun {
                                     tr(
-                                        "TUN 运行失败，请检查权限和虚拟网卡。",
-                                        "TUN failed. Check permissions and the virtual adapter.",
-                                        "TUN エラーです。権限と仮想アダプターを確認してください。",
-                                        "TUN 오류입니다. 권한과 가상 어댑터를 확인하세요.",
+                                        "TUN 连接失败，正在尝试恢复本地代理。",
+                                        "TUN failed. Trying to restore the local proxy.",
+                                        "TUN 接続に失敗しました。ローカルプロキシの復旧を試みます。",
+                                        "TUN 연결에 실패했습니다. 로컬 프록시 복구를 시도합니다.",
                                     )
                                 } else {
                                     tr(
@@ -246,7 +385,7 @@ impl Dashboard {
         .detach();
         let mut view = Self {
             extra: Extra {
-                data: monitor::Snapshot::load(),
+                data: monitor::Snapshot::load(store.data.current().map(monitor::NodeKey::from)),
                 autostart: autostart::enabled(),
                 mode: store.data.rules.mode,
                 lan: store.data.rules.lan,
@@ -317,12 +456,16 @@ impl Dashboard {
         self.error = true;
         self.log(Some(&detail.to_string()));
     }
+    fn commit_catalog(&mut self, next: Catalog) -> Result<()> {
+        self.store.commit(next)?;
+        self.extra
+            .select_node(self.store.data.current().map(monitor::NodeKey::from));
+        self.reindex();
+        Ok(())
+    }
     fn commit(&mut self, next: Catalog) -> bool {
-        match self.store.commit(next) {
-            Ok(()) => {
-                self.reindex();
-                true
-            }
+        match self.commit_catalog(next) {
+            Ok(()) => true,
             Err(e) if e.is::<store::SettingsConflict>() => {
                 self.fail(e.to_string());
                 false
@@ -388,7 +531,7 @@ impl Dashboard {
                     }
                 })
             {
-                self.transfer(
+                self.import_links(
                     move || transfer::qr(&bytes),
                     || {
                         tr(
@@ -454,6 +597,14 @@ impl Dashboard {
     }
 
     fn refresh_due(&mut self, cx: &mut Context<Self>) {
+        if (matches!(self.state, State::Idle)
+            || self.active.as_ref().map(monitor::NodeKey::from) != self.extra.data.node)
+            && let Some(last) = self.extra.data.history.last()
+            && last.date < monitor::month_start(monitor::local_now().date())
+        {
+            self.extra.data = monitor::Snapshot::load(self.extra.data.node);
+            cx.notify();
+        }
         if self.fetching || !self.store.data.auto_refresh {
             return;
         }
@@ -530,8 +681,7 @@ impl Dashboard {
                             let mut next = view.store.data.clone();
                             let first_selection = next.selected.is_none();
                             next.replace_feed(url, links)?;
-                            view.store.commit(next)?;
-                            view.reindex();
+                            view.commit_catalog(next)?;
                             if first_selection {
                                 view.start_selected();
                             }
@@ -595,12 +745,19 @@ impl Dashboard {
 
     fn active_changed(&self) -> bool {
         self.store.data.rules.mode != Mode::Direct
-            && self.active.is_some()
-            && self.store.data.current().map(|n| &n.link) != self.active.as_ref()
+            && self.active.as_ref().is_some_and(|active| {
+                self.store
+                    .data
+                    .current()
+                    .is_none_or(|selected| selected.id != active.id || selected.link != active.link)
+            })
     }
     fn command(&mut self, cmd: Command, next: State) {
         self.pending_delete = None;
         if self.service.send(cmd) {
+            if matches!(next, State::Starting { .. }) {
+                self.extra.reset_traffic();
+            }
             self.state = next;
         } else {
             self.fail(tr(
@@ -624,7 +781,7 @@ impl Dashboard {
             ));
             return false;
         }
-        if self.extra.tun {
+        if self.tun_enabled() {
             self.fail(tr(
                 "请先在设置中关闭 TUN 模式。",
                 "Turn off TUN in Settings first.",
@@ -637,51 +794,38 @@ impl Dashboard {
     }
     fn start_selected(&mut self) {
         if self.state == State::Idle && self.can_run() {
-            self.apply_connection(false);
+            self.apply_connection(ProxyMode::Local);
         }
     }
     // The catalog and routing mode determine the local proxy lifetime.
     // The desktop switch only controls whether apps use those listeners.
-    fn apply_connection(&mut self, system_proxy: bool) {
+    fn apply_connection(&mut self, mode: ProxyMode) {
         if !self.can_run() {
             if self.running() {
                 self.command(Command::Stop, State::Stopping);
             }
             return;
         }
-        self.active = self.store.data.current().map(|n| n.link.clone());
+        self.active = self.store.data.current().cloned();
         self.command(
             Command::Start {
-                link: self.active.clone().unwrap_or_default(),
-                system_proxy,
-                tun: self.extra.tun,
+                node: self.active.as_ref().map(monitor::NodeKey::from),
+                link: self
+                    .active
+                    .as_ref()
+                    .map(|n| n.link.clone())
+                    .unwrap_or_default(),
+                mode,
                 rules: self.store.data.rules.clone(),
             },
-            State::Starting { system_proxy },
+            State::Starting { mode },
         );
     }
     fn system_proxy_enabled(&self) -> bool {
-        match self.state {
-            State::Starting { system_proxy } | State::Running { system_proxy, .. } => system_proxy,
-            State::UpdatingSystemProxy(enabled) => enabled,
-            State::Idle | State::Stopping => false,
-        }
+        self.state.proxy_mode() == ProxyMode::System
     }
-    fn toggle_system_proxy(&mut self) {
-        if !self.proxy_supported || !self.can_edit_connection() {
-            return;
-        }
-        if self.running() {
-            let system_proxy = !self.system_proxy_enabled();
-            self.command(
-                Command::SystemProxy(system_proxy),
-                State::UpdatingSystemProxy(system_proxy),
-            );
-        } else if self.can_run() {
-            self.apply_connection(true);
-        } else {
-            self.fail(Self::import_first());
-        }
+    fn tun_enabled(&self) -> bool {
+        self.state.proxy_mode() == ProxyMode::Tun
     }
 
     fn import_first() -> &'static str {
@@ -693,29 +837,26 @@ impl Dashboard {
         )
     }
 
-    fn toggle_tun(&mut self) {
-        if self.busy() {
+    fn toggle_proxy(&mut self, requested: ProxyMode) {
+        if requested == ProxyMode::System && !self.proxy_supported {
             return;
         }
-        if self.system_proxy_enabled() {
-            self.fail(tr(
-                "请先关闭系统代理。",
-                "Turn off the system proxy first.",
-                "先にシステムプロキシをオフにしてください。",
-                "먼저 시스템 프록시를 끄세요.",
-            ));
-        } else if !self.can_run() {
+        let Some(next) = self.state.toggle(requested) else {
+            return;
+        };
+        if !self.can_run() {
             self.fail(Self::import_first());
-        } else if self.extra.testing.is_some() {
+        } else if requested == ProxyMode::Tun && self.extra.testing.is_some() {
             self.fail(tr(
                 "请先结束测速。",
                 "Finish testing first.",
                 "先に速度テストを終了してください。",
                 "먼저 속도 테스트를 종료하세요.",
             ));
+        } else if let State::UpdatingSystemProxy(mode) = next {
+            self.command(Command::SystemProxy(mode == ProxyMode::System), next);
         } else {
-            self.extra.tun = !self.extra.tun;
-            self.apply_connection(false);
+            self.apply_connection(next.proxy_mode());
         }
     }
 
@@ -764,7 +905,7 @@ impl Dashboard {
                     "選択した手動追加ノードを置き換えました。",
                     "선택한 수동 노드를 교체했습니다.",
                 ));
-                self.apply_connection(self.system_proxy_enabled());
+                self.apply_connection(self.state.proxy_mode());
             }
         }
     }
@@ -782,7 +923,7 @@ impl Dashboard {
             }
         }
         if self.state == State::Idle || self.active_changed() {
-            self.apply_connection(self.system_proxy_enabled());
+            self.apply_connection(self.state.proxy_mode());
         } else {
             self.notice(tr(
                 "已选中并记住该节点。",
@@ -840,7 +981,7 @@ impl Dashboard {
                 "삭제했습니다.",
             ));
             if removing_selected && (self.state == State::Idle || self.active_changed()) {
-                self.apply_connection(self.system_proxy_enabled());
+                self.apply_connection(self.state.proxy_mode());
             }
         }
     }

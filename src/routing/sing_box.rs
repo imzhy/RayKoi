@@ -132,13 +132,18 @@ pub(super) fn apply(settings: &Rules, parsed: Parsed, config: &mut Value) -> Res
     Ok(())
 }
 
-pub fn append_sing_box_tun(config: &mut Value, name: &str, routes: Vec<String>) -> Result<()> {
+pub fn append_sing_box_tun(
+    config: &mut Value,
+    name: &str,
+    addresses: &[&str],
+    routes: Vec<String>,
+) -> Result<()> {
     config["inbounds"]
         .as_array_mut()
         .context("缺少入站配置")?
         .push(json!({
             "type":"tun", "tag":"tun", "interface_name":name, "mtu":1400,
-            "address":["198.18.0.1/30","fd73:6c69:6e6b::1/126"],
+            "address":addresses,
             "auto_route":true, "route_address":routes, "dns_mode":"disabled"
         }));
     // Bind egress to the physical interface, including DNS and direct dials.
@@ -221,7 +226,13 @@ mod tests {
     #[test]
     fn tun_preserves_route_scope_and_does_not_hijack_dns() {
         let mut config = Rules::default().config(PORTS, TUIC).unwrap();
-        append_sing_box_tun(&mut config, "raykoi7", vec!["2000::/3".into()]).unwrap();
+        append_sing_box_tun(
+            &mut config,
+            "raykoi7",
+            &["fd73:6c69:6e6b::1/126"],
+            vec!["2000::/3".into()],
+        )
+        .unwrap();
         let tun = &config["inbounds"][2];
         assert_eq!(tun["interface_name"], "raykoi7");
         assert_eq!(tun["route_address"], json!(["2000::/3"]));
@@ -250,14 +261,21 @@ mod tests {
             dir.path().join(site),
             r#"{"version":3,"rules":[{"domain_suffix":["example"]}]}"#,
         )?;
-        for mode in [Mode::Proxy, Mode::Rules, Mode::China] {
+        for (mode, ipv6) in [
+            (Mode::Proxy, true),
+            (Mode::Rules, true),
+            (Mode::China, false),
+            (Mode::China, true),
+        ] {
             let mut config = policy(mode).config(PORTS, TUIC)?;
             if mode == Mode::China {
-                append_sing_box_tun(
-                    &mut config,
-                    "raykoi7",
-                    vec!["2000::/3".into(), "8.0.0.0/8".into()],
-                )?;
+                let mut addresses = vec!["198.18.0.1/30"];
+                let mut routes = vec!["8.0.0.0/8".into()];
+                if ipv6 {
+                    addresses.push("fd73:6c69:6e6b::1/126");
+                    routes.push("2000::/3".into());
+                }
+                append_sing_box_tun(&mut config, "raykoi7", &addresses, routes)?;
             }
             let mut child = Command::new(&binary)
                 .current_dir(dir.path())

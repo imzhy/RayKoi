@@ -117,6 +117,7 @@ def run(args, lab):
         until(lambda: state(True), "Tray did not reflect automatic startup")
         assert proxy_mode() == b"'none'"
         # Private keyfile backend only. Quit while connected must also restore it.
+        window_click(*NAV["home"])
         window_click(*SYSTEM_PROXY)
         until(lambda: proxy_mode() == b"'manual'", "Could not turn on system proxy")
         if args.minimize:
@@ -139,6 +140,7 @@ def run(args, lab):
         until(visible, "Tray Show did not restore RayKoi")
         win = open_ui(gui)
         assert state(True) and proxy_mode() == b"'manual'"
+        window_click(*NAV["home"])
         window_click(*SYSTEM_PROXY)
         until(lambda: proxy_mode() == b"'none'", "Could not disable system proxy")
         lab.check()

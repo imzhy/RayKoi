@@ -1,12 +1,12 @@
 use super::{Channel, HELPER, POLL};
 use anyhow::{Context, Result, ensure};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
     mem::size_of,
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -16,13 +16,17 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, INVALID_HANDLE_VALUE, LocalFree,
-        RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+        INVALID_HANDLE_VALUE, LocalFree, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     NetworkManagement::{
-        IpHelper::{ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2},
-        Ndis::NET_LUID_LH,
+        IpHelper::{
+            ConvertInterfaceAliasToLuid, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
+            MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+        },
+        Ndis::{IfOperStatusUp, NET_LUID_LH},
     },
+    Networking::WinSock::AF_INET6,
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SECURITY_ATTRIBUTES,
@@ -39,7 +43,6 @@ use windows_sys::Win32::{
             GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_WAIT,
             SetNamedPipeHandleState,
         },
-        SystemInformation::GetWindowsDirectoryW,
         Threading::{GetProcessId, WaitForSingleObject},
     },
     UI::{
@@ -237,12 +240,7 @@ impl Drop for StagingDir {
 
 pub(super) fn staging_dir() -> Result<StagingDir> {
     // Avoid %TEMP% and other directories supplied by an unelevated caller.
-    let mut buf = [0u16; 32768];
-    // SAFETY: buf is writable and its capacity is given in UTF-16 units.
-    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    ensure!(n > 0 && n < buf.len(), "无法定位 Windows 目录");
-    let base = PathBuf::from(OsString::from_wide(&buf[..n]));
-    ensure!(base.is_absolute(), "Windows 目录无效");
+    let base = crate::engine::windows_directory()?;
     let path = base
         .join("Temp")
         .join(format!("raykoi-tun-{}", std::process::id()));
@@ -279,10 +277,56 @@ pub(super) fn staging_dir() -> Result<StagingDir> {
     Ok(StagingDir(path))
 }
 
-fn luid(name: &str) -> Option<NET_LUID_LH> {
+pub(super) fn luid(name: &str) -> Option<NET_LUID_LH> {
     let mut id = NET_LUID_LH::default();
     // SAFETY: name is NUL-terminated and id is writable.
     (unsafe { ConvertInterfaceAliasToLuid(wide(name).as_ptr(), &mut id) } == 0).then_some(id)
+}
+
+// Does this prefix overlap the global unicast range we would capture?
+// Include default and split default routes, but not link-local, ULA,
+// loopback or multicast entries present even on IPv4-only networks.
+fn overlaps_global(first: u8, prefix_len: u8) -> bool {
+    (first ^ 0x20).leading_zeros() >= u32::from(prefix_len.min(3))
+}
+
+// Run before creating Wintun, otherwise the new 2000::/3 route would
+// count as its own upstream. This only queries IP Helper, never a server.
+pub(super) fn has_ipv6_route() -> bool {
+    let mut table = ptr::null_mut();
+    // SAFETY: IP Helper allocates NumEntries aligned rows. Only inspect the
+    // IPv6 union member after checking the family, and release the table
+    // after the last borrowed row has been examined.
+    unsafe {
+        match GetIpForwardTable2(AF_INET6, &mut table) {
+            ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED => return false,
+            0 if !table.is_null() => {}
+            // On a query failure retain IPv6 coverage instead of risking
+            // silently routing an existing IPv6 connection outside TUN.
+            _ => return true,
+        }
+        let rows = std::slice::from_raw_parts(
+            ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let found = rows.iter().any(|route| {
+            let prefix = &route.DestinationPrefix;
+            if route.Loopback
+                || route.ValidLifetime == 0
+                || prefix.Prefix.si_family != AF_INET6
+                || !overlaps_global(prefix.Prefix.Ipv6.sin6_addr.u.Byte[0], prefix.PrefixLength)
+            {
+                return false;
+            }
+            let mut interface = MIB_IF_ROW2 {
+                InterfaceLuid: route.InterfaceLuid,
+                ..Default::default()
+            };
+            GetIfEntry2(&mut interface) != 0 || interface.OperStatus == IfOperStatusUp
+        });
+        FreeMibTable(table.cast());
+        found
+    }
 }
 
 pub(super) fn prepare(name: &str) -> Result<()> {
@@ -313,4 +357,19 @@ pub(super) fn totals(name: &str) -> Option<(u64, u64)> {
     };
     // SAFETY: the LUID selects the adapter; the API fills a valid buffer.
     (unsafe { GetIfEntry2(&mut row) } == 0).then_some((row.OutOctets, row.InOctets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_scope_distinguishes_public_routes_from_local_entries() {
+        for (first, bits) in [(0, 0), (0, 1), (0, 2), (0x20, 3), (0x24, 32), (0x3f, 64)] {
+            assert!(overlaps_global(first, bits));
+        }
+        for (first, bits) in [(0x80, 1), (0, 128), (0xfc, 7), (0xfe, 10), (0xff, 8)] {
+            assert!(!overlaps_global(first, bits));
+        }
+    }
 }

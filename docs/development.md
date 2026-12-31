@@ -132,10 +132,30 @@ RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked xray_accepts_gener
 RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked tun::tests -- --include-ignored
 RAYKOI_TEST_SING_BOX="$PWD/target/linux/sing-box" cargo test --locked sing_box_checks_split_and_tun -- --ignored
 XRAY_PATH="$PWD/target/linux/xray" SING_BOX_PATH="$PWD/target/linux/sing-box" cargo test --locked switching_cores_reuses_desktop_ports -- --ignored
+XRAY_PATH="$PWD/target/linux/xray" SING_BOX_PATH="$PWD/target/linux/sing-box" cargo test --locked bundled_cores_split_local_traffic_by_outbound -- --ignored
 python3 tests/quic.py target/linux/raykoi target/linux/xray target/linux/sing-box
 ```
 
 `tests/quic.py` 在回环地址启动临时服务，分别验证 TUIC 和 Hysteria2 的内核选择、SOCKS5 和 HTTP 转发、未受信任证书拒绝及配置管道关闭后的清理。Windows 可将以上三个程序路径换成解压目录中对应的 `.exe` 文件。测试需要 Python 3.8+ 和 OpenSSL，不修改系统信任库。
+
+### TUN 流量回归
+
+`tests/tun-traffic.py` 验证全局直连用量为零、两种内核的混合分流、IPv4 / IPv6、应用和站点归属，以及同时连接本地 HTTP 端口时的出站判定。请在离线 Linux 容器中测试，避免影响宿主机路由。以下示例假设已构建测试镜像 `raykoi-tun-lab:isolated`，内含 Python 3、iproute2 和客户端所需的动态库。容器启动时只应有回环接口。
+
+```bash
+docker run --rm --network none --device /dev/net/tun --cap-add NET_ADMIN \
+  -v "$PWD/target/linux:/lab:ro" -v "$PWD/tests:/tests:ro" \
+  raykoi-tun-lab:isolated sh -ec '
+    test "$(ls /sys/class/net)" = lo
+    ip link add labnet type dummy
+    ip addr add 10.42.33.1/24 dev labnet
+    ip -6 addr add fd00:42:33::1/64 dev labnet nodad
+    ip link set dev labnet up
+    ip route add default dev labnet
+    ip -6 route add default dev labnet
+    python3 /tests/tun-traffic.py /lab/raykoi
+  '
+```
 
 ### Linux 发行包
 
@@ -156,7 +176,7 @@ bash tests/linux-package.sh dist/RayKoi-0.4.0-linux-x64.deb
 bash tests/linux-package.sh --installed dist/RayKoi-0.4.0-linux-x64.deb
 ```
 
-Wayland 测试在 Weston 中清除客户端的 `DISPLAY`，验证首页、底部提示、工具页重绘和关闭按钮。`tests/composite.py` 开启 X11 Composite，在 24 位屏幕和可用的 32 位窗口格式下检查首帧、导入节点和窗口缩放。其余 X11 测试关闭 Composite 作为对照。测试还会在独立窗口核对实际加载的私有库、自动回退和手动软件渲染。
+Wayland 测试在 Weston 中清除客户端的 `DISPLAY`，验证首页、底部提示、切换到流量页后的重绘和关闭按钮。`tests/composite.py` 开启 X11 Composite，在 24 位屏幕和可用的 32 位窗口格式下检查首帧、导入节点和窗口缩放。其余 X11 测试关闭 Composite 作为对照。测试还会在独立窗口核对实际加载的私有库、自动回退和手动软件渲染。
 
 `tests/e2e.py` 检查 VLESS + WS + TLS、私有 CA、错误主机名、未受信任证书及 EOF 清理。`tests/protocols.py` 检查其他协议的本机转发。两者使用回环地址、临时测试凭据和真实 Xray 服务端，不把证书装入系统。TUN 配置检查不会创建网卡。KDE 集成测试使用临时 HOME 和 XDG 配置目录，缺少 KConfig 工具时会跳过。
 

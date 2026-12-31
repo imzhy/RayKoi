@@ -1,10 +1,10 @@
-use super::checks::Test;
 use super::*;
 use crate::i18n::{Language, current};
 use controls::{rgb, *};
 use gpui_kit::component::{Icon, IconName, TitleBar, tooltip::Tooltip};
 
 mod controls;
+mod home;
 mod library;
 mod pages;
 mod settings;
@@ -43,13 +43,13 @@ impl Dashboard {
     ) -> impl IntoElement {
         let feeds = id == "feeds";
         let selected =
-            self.extra.screen == screen && (screen != Screen::Home || self.feeds == feeds);
+            self.extra.screen == screen && (screen != Screen::Library || self.feeds == feeds);
         let mut item = navigation_row(id, label, selected)
             .px(px(11.))
             .gap(px(11.))
             .child(glyph(icon, 16., MUTED))
             .child(text(label, 14., INK));
-        if screen == Screen::Home {
+        if screen == Screen::Library {
             let n = if feeds {
                 self.store.data.feeds.len()
             } else {
@@ -62,7 +62,7 @@ impl Dashboard {
             }
         }
         item.on_click(cx.listener(move |v, _, w, cx| {
-            if screen == Screen::Home && (v.feeds != feeds || selected) {
+            if screen == Screen::Library && (v.feeds != feeds || selected) {
                 v.toggle_tab(feeds);
             }
             v.screen(screen, w, cx);
@@ -165,17 +165,24 @@ impl Dashboard {
             .pb(px(10.))
             .gap(px(2.))
             .child(self.nav_item(
+                "home",
+                tr("首页", "Home", "ホーム", "홈"),
+                IconName::LayoutDashboard,
+                Screen::Home,
+                cx,
+            ))
+            .child(self.nav_item(
                 "nodes",
                 tr("节点", "Nodes", "ノード", "노드"),
                 IconName::Globe,
-                Screen::Home,
+                Screen::Library,
                 cx,
             ))
             .child(self.nav_item(
                 "feeds",
                 tr("订阅", "Feeds", "購読", "구독"),
                 IconName::Inbox,
-                Screen::Home,
+                Screen::Library,
                 cx,
             ))
             .child(self.nav_item(
@@ -183,13 +190,6 @@ impl Dashboard {
                 tr("分流", "Routes", "ルーティング", "라우팅"),
                 IconName::Network,
                 Screen::Routes,
-                cx,
-            ))
-            .child(self.nav_item(
-                "tools",
-                tr("工具", "Tools", "ツール", "도구"),
-                IconName::Settings2,
-                Screen::Tools,
                 cx,
             ))
             .child(self.nav_item(
@@ -251,15 +251,15 @@ impl Dashboard {
             .child(switch(on))
             .tooltip(|w, cx| {
                 Tooltip::new(tr(
-                    "关闭后恢复系统设置，本地代理继续运行",
-                    "Turning this off restores system settings and keeps the local proxy running",
-                    "オフにするとシステム設定を元に戻し、ローカルプロキシは動作を続けます",
-                    "끄면 시스템 설정이 복원되고 로컬 프록시는 계속 실행됩니다",
+                    "开启时自动关闭 TUN。关闭后恢复原系统代理设置，本地代理继续运行。",
+                    "Enabling this stops TUN. Turning it off restores the previous proxy settings and keeps the local proxy running.",
+                    "オンにすると TUN を停止します。オフにすると元の設定に戻り、ローカルプロキシは動作を続けます。",
+                    "켜면 TUN이 꺼집니다. 끄면 이전 프록시 설정이 복원되고 로컬 프록시는 계속 실행됩니다.",
                 ))
                 .build(w, cx)
             })
             .on_click(cx.listener(|v, _, _, cx| {
-                v.toggle_system_proxy();
+                v.toggle_proxy(ProxyMode::System);
                 cx.notify();
             }))
             .into_any_element()
@@ -269,9 +269,9 @@ impl Dashboard {
         let db = &self.store.data;
         let current = self
             .active
-            .as_deref()
-            .and_then(|link| node::parse(link).ok())
-            .or_else(|| db.current().map(|e| e.node()));
+            .as_ref()
+            .or_else(|| db.current())
+            .map(catalog::Entry::node);
         let direct = db.rules.mode == Mode::Direct;
         let status = match self.state {
             State::Idle if self.can_run() => {
@@ -350,7 +350,7 @@ impl Dashboard {
                     .child(glyph(IconName::ChevronRight, 13., MUTED))
                     .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Routes, w, cx))),
             );
-        if self.extra.tun {
+        if self.tun_enabled() {
             state = state.child(bold("TUN", 12., ACCENT));
         }
         let summary = column()
@@ -495,7 +495,15 @@ impl Dashboard {
             }
             return;
         }
-        if self.extra.screen != Screen::Home {
+        if self.extra.screen == Screen::Home
+            && !e.is_held
+            && key.modifiers.control
+            && (key.key == "v" || (key.key == "f" && !self.store.data.nodes.is_empty()))
+        {
+            self.toggle_tab(false);
+            self.screen(Screen::Library, window, cx);
+        }
+        if self.extra.screen != Screen::Library {
             if key.key == "escape" {
                 self.screen(Screen::Home, window, cx);
             }
@@ -529,7 +537,8 @@ impl Dashboard {
     fn main_panel(&self, width: f32, panel: Rgba, cx: &mut Context<Self>) -> Div {
         let content_width = width - SIDEBAR - PANEL_GAP - 2. * PANEL_BORDER;
         let content = match self.extra.screen {
-            Screen::Home => self.library(content_width, cx),
+            Screen::Home => self.home(cx).into_any_element(),
+            Screen::Library => self.library(content_width, cx),
             Screen::Preferences => self.preferences(content_width, cx).into_any_element(),
             _ => column()
                 .flex_1()
@@ -540,11 +549,11 @@ impl Dashboard {
                 .child(self.page_view(cx))
                 .into_any_element(),
         };
-        // Keep the connection bar in place and let the backdrop show between settings cards.
-        let (surface, header) = if self.extra.screen == Screen::Preferences {
-            (panel.opacity(0.18), panel)
+        // Let the backdrop show between settings cards.
+        let surface = if self.extra.screen == Screen::Preferences {
+            panel.opacity(0.18)
         } else {
-            (panel, rgba(0))
+            panel
         };
         row()
             .w_full()
@@ -562,7 +571,6 @@ impl Dashboard {
                     .border_color(rgb(LINE))
                     .bg(surface)
                     .overflow_hidden()
-                    .child(self.connection(cx).bg(header))
                     .child(content),
             )
     }

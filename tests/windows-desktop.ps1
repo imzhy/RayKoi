@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Client,
     [ValidateSet('auto','11','10')][string]$ExpectedWindows = 'auto',
     [ValidateSet('auto','hardware','software','fallback')][string]$Renderer = 'auto',
-    [ValidateSet('auto','mica','gradient')][string]$ExpectedBackdrop = 'auto'
+    [ValidateSet('auto','mica','gradient')][string]$ExpectedBackdrop = 'auto',
+    [switch]$Traffic
 )
 
 $ErrorActionPreference = 'Stop'
@@ -170,6 +171,23 @@ try {
     $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $info.RedirectStandardError = $true
     $info.Environment['LOCALAPPDATA'] = $scratch.FullName
+    if ($Traffic) {
+        # Start an isolated direct proxy on ephemeral ports, without changing WinINet.
+        $config = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'RayKoi')
+        Set-Content -LiteralPath (Join-Path $config.FullName 'settings.json') -Encoding Ascii -Value '{"theme":"system","rules":{"mode":"Direct"}}'
+        $loopback = [Net.IPAddress]::Loopback
+        $http = [Net.Sockets.TcpListener]::new($loopback, 0)
+        $socks = [Net.Sockets.TcpListener]::new($loopback, 0)
+        try {
+            $http.Start()
+            $socks.Start()
+            $httpPort = $http.LocalEndpoint.Port
+            $info.Arguments = "--http-port $httpPort --socks-port $($socks.LocalEndpoint.Port)"
+        } finally {
+            $http.Stop()
+            $socks.Stop()
+        }
+    }
     [void]$info.Environment.Remove('RAYKOI_RENDERER')
     [void]$info.Environment.Remove('RAYKOI_TEST_FAIL_HARDWARE')
     if ($Renderer -eq 'software') { $info.Environment['RAYKOI_RENDERER'] = 'software' }
@@ -250,13 +268,43 @@ try {
     if ((Get-RayKoiBackdrop $window) -ne $backdrop) { throw 'Backdrop changed after moving' }
     Write-Output "PASS window move with $backdrop backdrop"
 
+    if ($Traffic) {
+        $origin = [Net.Sockets.TcpListener]::new($loopback, 0)
+        $clientSocket = [Net.Sockets.TcpClient]::new()
+        $serverSocket = $null
+        try {
+            $origin.Start()
+            $pending = $origin.AcceptTcpClientAsync()
+            $clientSocket.Connect($loopback, $httpPort)
+            $stream = $clientSocket.GetStream()
+            $address = "127.0.0.1:$($origin.LocalEndpoint.Port)"
+            $request = [Text.Encoding]::ASCII.GetBytes("GET http://$address/traffic-test HTTP/1.1`r`nHost: $address`r`nConnection: close`r`n`r`n")
+            $stream.Write($request, 0, $request.Length)
+            if (-not $pending.Wait(5000)) { throw 'Local proxy did not reach the HTTP origin' }
+            $serverSocket = $pending.Result
+            $server = $serverSocket.GetStream()
+            $server.ReadTimeout = 4000
+            $buffer = [byte[]]::new(4096)
+            if ($server.Read($buffer, 0, $buffer.Length) -le 0) { throw 'No HTTP request' }
+            Start-Sleep -Milliseconds 300
+            $response = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`nOK")
+            $server.Write($response, 0, $response.Length)
+            $stream.ReadTimeout = 4000
+            if ($stream.Read($buffer, 0, $buffer.Length) -le 0) { throw 'No HTTP response' }
+        } finally {
+            $clientSocket.Dispose()
+            if ($serverSocket) { $serverSocket.Dispose() }
+            $origin.Stop()
+        }
+    }
+
     $settingsFile = Join-Path $scratch.FullName 'RayKoi/settings.json'
     Assert-RayKoiTheme 'system'
     if ($ExpectedBackdrop -ne 'auto') {
         [RayKoiTrayWindowTest]::Click($window, 76, -60) # Preferences
-        foreach ($choice in @(@('dark', 293), @('light', 263), @('system', 232))) {
+        foreach ($choice in @(@('dark', 229), @('light', 199), @('system', 168))) {
             Start-Sleep -Milliseconds 300
-            [RayKoiTrayWindowTest]::Click($window, -98, 191) # Theme dropdown
+            [RayKoiTrayWindowTest]::Click($window, -98, 127) # Theme dropdown
             Start-Sleep -Milliseconds 250
             [RayKoiTrayWindowTest]::Click($window, -98, $choice[1])
             # Deliver WM_THEMECHANGED only to the test instance. Never change
@@ -282,6 +330,13 @@ try {
         throw 'Failed to close the RayKoi window'
     }
     Write-Output 'PASS isolated RayKoi desktop, tray open callback and normal close'
+    if ($Traffic) {
+        if ((Test-Path -LiteralPath (Join-Path $config.FullName 'traffic.v2.json')) -or
+            (Test-Path -Path (Join-Path $config.FullName 'traffic.v3/*.json'))) {
+            throw 'Direct HTTP traffic was recorded in proxy history'
+        }
+        Write-Output 'PASS direct loopback HTTP request excluded from node usage'
+    }
 } finally {
     if ($null -ne $app) {
         if (-not $app.HasExited) { $app.Kill(); [void]$app.WaitForExit(5000) }

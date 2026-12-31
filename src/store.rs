@@ -31,8 +31,19 @@ pub fn directory() -> Result<PathBuf> {
     Ok(path)
 }
 
+// A concurrently starting core can briefly inherit a copy of the file
+// descriptor between fork and exec. Release the instance lock explicitly
+// when the owner closes the profile, even if this copy is still open.
+struct InstanceLock(File);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Store {
-    _lock: File,
+    _lock: InstanceLock,
     file: PathBuf,
     // Compare the actual file, including edits to formatting, before replacing it.
     settings_bytes: Vec<u8>,
@@ -99,7 +110,7 @@ impl Store {
             Err(e) => return Err(e).context("无法读取节点数据"),
         };
         let mut store = Self {
-            _lock: guard,
+            _lock: InstanceLock(guard),
             file,
             settings_bytes: Vec::new(),
             data,
@@ -205,6 +216,9 @@ mod tests {
         }
         next.selected = None;
         assert!(store.commit(next).is_err());
+        // Simulate a forked child still holding this file until exec.
+        #[cfg(unix)]
+        let _inherited = store._lock.0.try_clone()?;
         drop(store);
         let db = Store::open(temp.path())?.data;
         assert!(db.auto_refresh);

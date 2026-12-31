@@ -13,7 +13,55 @@ use std::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+// Wintun can install a driver on first use. Xray also retries interface
+// configuration for up to 15 seconds before it opens the local listeners.
+#[cfg(windows)]
+pub(crate) const WINDOWS_TUN_TIMEOUT: Duration = Duration::from_secs(45);
 const CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+pub(crate) fn windows_directory() -> Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = [0u16; 32768];
+    // SAFETY: buf has room for the advertised number of UTF-16 code units.
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    ensure!(n > 0 && n < buf.len(), "无法定位 Windows 目录");
+    let windows = PathBuf::from(OsString::from_wide(&buf[..n]));
+    ensure!(windows.is_absolute(), "Windows 目录无效");
+    Ok(windows)
+}
+
+#[cfg(windows)]
+fn windows_tun_environment(command: &mut Command, staging: &Path) -> Result<()> {
+    // SetupAPI needs more than SystemRoot to import wintun.inf. In
+    // particular Windows expands %SystemDrive% when resolving ProgramData.
+    // Derive paths from the OS, never from the caller's environment.
+    let windows = windows_directory()?;
+    let drive = windows.components().next().context("缺少系统盘")?;
+    let system = windows.join("System32");
+    command
+        .env_clear()
+        .env("SystemDrive", drive.as_os_str())
+        .env("SystemRoot", &windows)
+        .env("windir", &windows)
+        .env("TEMP", staging)
+        .env("TMP", staging)
+        .env("PATH", env::join_paths([&system, &windows])?)
+        .env("ComSpec", system.join("cmd.exe"))
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct StartupTimeout(Core);
+
+impl std::fmt::Display for StartupTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 启动超时，本地代理未就绪", self.0.name())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Core {
@@ -90,6 +138,10 @@ impl Engine {
     /// Wait for local listeners only. A successful launch cannot prove that the
     /// configured remote server is reachable or accepts the supplied credentials.
     pub fn start(binary: &Path, config: &Value, socks_port: u16, http_port: u16) -> Result<Self> {
+        Self::start_reserved(binary, config, Self::reserve(socks_port, http_port)?)
+    }
+
+    pub(crate) fn reserve(socks_port: u16, http_port: u16) -> Result<[TcpListener; 2]> {
         ensure!(socks_port != 0 && http_port != 0, "代理端口不能为 0");
         ensure!(socks_port != http_port, "SOCKS5 与 HTTP 需要使用不同的端口");
         let ports = [socks_port, http_port].map(|p| SocketAddr::from((Ipv4Addr::LOCALHOST, p)));
@@ -98,7 +150,25 @@ impl Engine {
         let reserve = |addr: SocketAddr| {
             TcpListener::bind(addr).with_context(|| format!("无法监听 {addr}，端口可能已被占用"))
         };
-        Self::start_reserved(binary, config, [reserve(ports[0])?, reserve(ports[1])?])
+        Ok([reserve(ports[0])?, reserve(ports[1])?])
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn start_metered(
+        binary: &Path,
+        config: &mut Value,
+        reservations: [TcpListener; 2],
+        routes: crate::monitor::routes::Routes,
+    ) -> Result<Self> {
+        // Global Direct has no proxy outbound. Keep logging disabled there.
+        if config["outbounds"][0]["tag"] != "proxy" {
+            return Self::start_reserved(binary, config, reservations);
+        }
+        config["log"] = match Core::from_config(config) {
+            Core::Xray => serde_json::json!({"loglevel":"error"}),
+            Core::SingBox => serde_json::json!({"level":"info","timestamp":false}),
+        };
+        Self::launch(binary, config, reservations, Some(routes))
     }
 
     /// Keep the original sockets open through spawn. Rebinding ephemeral
@@ -107,6 +177,21 @@ impl Engine {
         binary: &Path,
         config: &Value,
         reservations: [TcpListener; 2],
+    ) -> Result<Self> {
+        Self::launch(
+            binary,
+            config,
+            reservations,
+            #[cfg(feature = "desktop")]
+            None,
+        )
+    }
+
+    fn launch(
+        binary: &Path,
+        config: &Value,
+        reservations: [TcpListener; 2],
+        #[cfg(feature = "desktop")] routes: Option<crate::monitor::routes::Routes>,
     ) -> Result<Self> {
         let ports = [reservations[0].local_addr()?, reservations[1].local_addr()?];
         let core = Core::from_config(config);
@@ -121,20 +206,11 @@ impl Engine {
         });
         let mut command = Command::new(&binary);
         if is_tun {
-            command.env_clear().current_dir(assets);
+            command.current_dir(assets);
+            #[cfg(not(windows))]
+            command.env_clear();
             #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStringExt;
-                let mut buf = [0u16; 32768];
-                let n = unsafe {
-                    windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW(
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                    )
-                } as usize;
-                ensure!(n > 0 && n < buf.len(), "无法确定系统目录");
-                command.env("SystemRoot", std::ffi::OsString::from_wide(&buf[..n]));
-            }
+            windows_tun_environment(&mut command, assets)?;
         }
         match core {
             Core::Xray => {
@@ -156,6 +232,14 @@ impl Engine {
             // Core logs can contain credentials or the original configuration.
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(feature = "desktop")]
+        if routes.is_some() {
+            match core {
+                Core::Xray => command.stdout(Stdio::piped()),
+                // Linux enables ANSI colors even when stderr is a pipe.
+                Core::SingBox => command.arg("--disable-color").stderr(Stdio::piped()),
+            };
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -190,6 +274,18 @@ impl Engine {
             child,
             _guard: guard,
         };
+        #[cfg(feature = "desktop")]
+        if let Some(routes) = routes {
+            // Never forward, persist or include the raw stream in diagnostics.
+            match core {
+                Core::Xray => {
+                    routes.listen(core, engine.child.stdout.take().context("缺少路由管道")?)?
+                }
+                Core::SingBox => {
+                    routes.listen(core, engine.child.stderr.take().context("缺少路由管道")?)?
+                }
+            }
+        }
         let mut stdin = engine.child.stdin.take().context("无法打开内核输入管道")?;
         drop(reservations);
         #[cfg(target_os = "linux")]
@@ -200,13 +296,14 @@ impl Engine {
             .name("core-config".into())
             .spawn(move || stdin.write_all(&data))
             .context("无法创建内核配置写入线程")?;
-        // The local sing-box rules contain over 100k domains. Allow time to
-        // index them on slower machines, within the helper's 30s handshake.
+        // The local sing-box rules contain over 100k domains.
         let timeout = if core == Core::SingBox && config["route"]["rule_set"].is_array() {
             Duration::from_secs(20)
         } else {
             START_TIMEOUT
         };
+        #[cfg(windows)]
+        let timeout = if is_tun { WINDOWS_TUN_TIMEOUT } else { timeout };
         let deadline = Instant::now() + timeout;
         while !writer.is_finished() {
             engine.check_startup(deadline)?;
@@ -232,11 +329,7 @@ impl Engine {
 
     fn check_startup(&mut self, deadline: Instant) -> Result<()> {
         self.poll()?;
-        ensure!(
-            Instant::now() < deadline,
-            "{} 启动超时，本地代理未就绪",
-            self.core.name()
-        );
+        ensure!(Instant::now() < deadline, StartupTimeout(self.core));
         Ok(())
     }
 
@@ -271,6 +364,64 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tun_uses_system_driver_paths_without_user_overrides() {
+        const CHILD: &str = "RAYKOI_TEST_TUN_ENV";
+        if env::var_os(CHILD).is_some() {
+            use std::ptr::null_mut;
+            use windows_sys::Win32::UI::Shell::{CSIDL_COMMON_APPDATA, SHGetFolderPathW};
+            // Read the shared data folder in a fresh process so that the
+            // shell cannot reuse the parent process's cached paths.
+            let mut buf = [0u16; 260];
+            // SAFETY: the output holds MAX_PATH units. No folder is created.
+            let hr = unsafe {
+                SHGetFolderPathW(
+                    null_mut(),
+                    CSIDL_COMMON_APPDATA as i32,
+                    null_mut(),
+                    0,
+                    buf.as_mut_ptr(),
+                )
+            };
+            assert_eq!(hr, 0, "ProgramData lookup failed: {hr:#x}");
+            return;
+        }
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .env("XRAY_LOCATION_CONFDIR", "user")
+            .env("PATH", "user");
+        let staging = tempfile::tempdir().unwrap();
+        windows_tun_environment(&mut command, staging.path()).unwrap();
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.unwrap()))
+            .collect();
+        assert!(!env.contains_key("XRAY_LOCATION_CONFDIR"));
+        assert_eq!(env["WINDIR"], env["SYSTEMROOT"]);
+        assert_eq!(Path::new(env["TEMP"]), staging.path());
+        assert_eq!(env["TMP"], env["TEMP"]);
+        let windows = Path::new(env["WINDIR"]);
+        assert_eq!(
+            env["SYSTEMDRIVE"],
+            windows.components().next().unwrap().as_os_str()
+        );
+        assert_eq!(
+            std::env::split_paths(env["PATH"]).collect::<Vec<_>>(),
+            [windows.join("System32"), windows.to_owned()]
+        );
+        let output = command
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "engine::tests::tun_uses_system_driver_paths_without_user_overrides",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     fn launch_error(socks: u16, http: u16) -> String {
         Engine::start(Path::new("missing-xray"), &Value::Null, socks, http)

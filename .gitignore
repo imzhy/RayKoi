@@ -18,6 +18,8 @@
 *.raykoi
 profiles.v1
 traffic.v1.json
+traffic.v2.json
+traffic.v3/
 system-proxy.json
 system-proxy-kde.json
 instance.lock

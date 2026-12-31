@@ -1,5 +1,5 @@
 //! Only editable preferences belong in this file. Node links and feed URLs
-//! remain in the profile and in the user's encrypted backups.
+//! remain in the profile.
 use super::{Store, stage};
 use crate::{
     catalog::{Catalog, ThemeChoice},
@@ -31,8 +31,8 @@ struct Settings {
     rules: Rules,
 }
 
-// Partial rules are convenient for hand editing. Keep full profiles, backups
-// and the privileged TUN request strict by applying defaults only here.
+// Partial rules are convenient for hand editing. Keep full profiles and the
+// privileged TUN request strict by applying defaults only here.
 #[derive(Deserialize)]
 #[serde(remote = "Rules", default = "Rules::default", deny_unknown_fields)]
 struct EditableRules {

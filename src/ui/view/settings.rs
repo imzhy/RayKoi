@@ -1,6 +1,8 @@
 use super::*;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
+mod projects;
+
 const SCROLL_GUTTER: f32 = 14.;
 const CARD_INSET: f32 = 12.;
 
@@ -75,8 +77,8 @@ enum Control {
     Theme,
     Language,
     Toggle(Toggle, bool),
-    Keys(&'static [&'static str]),
     Config,
+    Project(&'static str),
     Manual,
 }
 
@@ -114,10 +116,7 @@ impl Setting {
         self.title.to_lowercase().contains(query)
             || self.description.to_lowercase().contains(query)
             || match self.control {
-                Control::Keys(keys) => keys
-                    .join(" ")
-                    .to_lowercase()
-                    .contains(&query.replace('+', " ")),
+                Control::Project(url) => url.to_lowercase().contains(query),
                 Control::Language => LanguageChoice::OPTIONS
                     .iter()
                     .any(|lang| lang.label().to_lowercase().contains(query)),
@@ -139,13 +138,6 @@ fn power(size: f32, color: Tone) -> Svg {
         .text_color(rgb(color))
 }
 
-fn keyboard(size: f32, color: Tone) -> Svg {
-    svg()
-        .data(include_bytes!("../keyboard.svg"))
-        .size(px(size))
-        .text_color(rgb(color))
-}
-
 fn card_fill() -> Rgba {
     if DARK.get() {
         rgba(0x35373ce0)
@@ -162,19 +154,12 @@ fn outline() -> Rgba {
     }
 }
 
-fn keycap(label: &'static str) -> Div {
-    row()
-        .flex_none()
-        .justify_center()
-        .min_w(px(26.))
-        .h(px(24.))
-        .px(px(7.))
-        .rounded(px(4.))
-        .border_1()
-        .border_b(px(2.))
-        .border_color(rgb(EDGE))
-        .bg(rgb(SURFACE))
-        .child(text(label, 12., INK))
+fn card_hover() -> Rgba {
+    if DARK.get() {
+        rgba(0x404248e0)
+    } else {
+        rgba(0xffffffda)
+    }
 }
 
 fn toggle_switch(on: bool) -> Div {
@@ -309,10 +294,10 @@ impl Dashboard {
                         ),
                         if self.proxy_supported {
                             tr(
-                                "手动开启后，切换节点时保持开启。关闭后本地代理继续运行。",
-                                "Stays on across node changes. Turning it off keeps the local proxy running.",
-                                "ノードを変更しても有効です。オフにしてもローカルプロキシは稼働します。",
-                                "노드를 바꿔도 유지됩니다. 꺼도 로컬 프록시는 계속 실행됩니다.",
+                                "开启时自动关闭虚拟网卡。关闭后本地代理继续运行。",
+                                "Enabling this stops the virtual adapter. Turning it off keeps the local proxy running.",
+                                "オンにすると仮想アダプターを停止します。オフでもローカルプロキシは動作します。",
+                                "켜면 가상 어댑터가 꺼집니다. 꺼도 로컬 프록시는 계속 실행됩니다.",
                             )
                         } else {
                             tr(
@@ -337,51 +322,12 @@ impl Dashboard {
                             "TUN 가상 어댑터",
                         ),
                         tr(
-                            "需先关闭系统代理。开启时请求管理员权限，仅本次运行有效。",
-                            "Turn off system proxy first. Requires elevation and applies to this session only.",
-                            "先にシステムプロキシをオフにしてください。今回のみ有効で、管理者権限が必要です。",
-                            "먼저 시스템 프록시를 끄세요. 관리자 권한이 필요하며 이번 세션에만 적용됩니다.",
+                            "开启时自动关闭系统代理并请求管理员权限，仅本次运行有效。",
+                            "Enabling this turns off the system proxy and requests admin access for this session.",
+                            "システムプロキシをオフにし、今回の起動中のみ管理者権限を求めます。",
+                            "켜면 시스템 프록시가 꺼지고 이번 세션에만 관리자 권한을 요청합니다.",
                         ),
-                        Control::Toggle(Toggle::Tun, self.extra.tun),
-                    ),
-                ],
-            },
-            Section {
-                title: tr("快捷键", "Shortcuts", "ショートカット", "단축키"),
-                icon: keyboard(16., MUTED).into_any_element(),
-                items: vec![
-                    Setting::new(
-                        glyph(IconName::Search, 19., INK),
-                        tr(
-                            "搜索节点或设置",
-                            "Search nodes or settings",
-                            "ノードや設定を検索",
-                            "노드 또는 설정 검색",
-                        ),
-                        "",
-                        Control::Keys(&["Ctrl", "F"]),
-                    ),
-                    Setting::new(
-                        glyph(IconName::Copy, 19., INK),
-                        tr(
-                            "粘贴节点或订阅",
-                            "Paste nodes or subscriptions",
-                            "ノードや購読を貼り付け",
-                            "노드 또는 구독 붙여넣기",
-                        ),
-                        "",
-                        Control::Keys(&["Ctrl", "V"]),
-                    ),
-                    Setting::new(
-                        glyph(IconName::BookOpen, 19., INK),
-                        tr(
-                            "滚动节点或订阅列表",
-                            "Scroll nodes or feeds",
-                            "ノード・購読一覧をスクロール",
-                            "노드 또는 구독 목록 스크롤",
-                        ),
-                        "",
-                        Control::Keys(&["Page Up", "Page Down"]),
+                        Control::Toggle(Toggle::Tun, self.tun_enabled()),
                     ),
                 ],
             },
@@ -400,12 +346,17 @@ impl Dashboard {
                     Control::Config,
                 )],
             },
+            Section {
+                title: tr("开源组件", "Open source", "オープンソース", "오픈 소스"),
+                icon: glyph(IconName::Heart, 16., MUTED).into_any_element(),
+                items: projects::items(),
+            },
         ]
     }
 
     fn change_setting(&mut self, toggle: Toggle, on: bool) {
         match toggle {
-            Toggle::SystemProxy => self.toggle_system_proxy(),
+            Toggle::SystemProxy => self.toggle_proxy(ProxyMode::System),
             Toggle::Login => match autostart::set(!on) {
                 Ok(()) => {
                     self.extra.autostart = autostart::enabled();
@@ -426,7 +377,7 @@ impl Dashboard {
                     e,
                 ),
             },
-            Toggle::Tun => self.toggle_tun(),
+            Toggle::Tun => self.toggle_proxy(ProxyMode::Tun),
             Toggle::Tray => {
                 let mut db = self.store.data.clone();
                 db.minimize = !on;
@@ -443,14 +394,21 @@ impl Dashboard {
     }
 
     fn setting_card(&self, item: Setting, card_width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let mut info = column()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(1.))
-            .child(text(item.title, 14., INK).whitespace_normal());
-        if !item.description.is_empty() {
-            info = info.child(text(item.description, 12., MUTED).whitespace_normal());
-        }
+        let info = column().flex_1().min_w(px(0.)).gap(px(1.));
+        let title = text(item.title, 14., INK).whitespace_normal();
+        let description = text(item.description, 12., MUTED).whitespace_normal();
+        let info = if let Control::Project(url) = item.control {
+            info.child(
+                row()
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .child(title)
+                    .child(description),
+            )
+            .child(text(url, 12., ACCENT).whitespace_normal())
+        } else {
+            info.child(title).child(description)
+        };
         let labels = row()
             .min_w(px(0.))
             .gap(px(10.))
@@ -494,13 +452,7 @@ impl Dashboard {
                     .aria_description(item.description)
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
                     .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(if DARK.get() {
-                            rgba(0x404248e0)
-                        } else {
-                            rgba(0xffffffda)
-                        })
-                    })
+                    .hover(|s| s.bg(card_hover()))
                     .child(toggle_switch(on))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.change_setting(toggle, on);
@@ -518,12 +470,18 @@ impl Dashboard {
                 return card.into_any_element();
             }
             Control::Manual => card.child(text(tr("手动", "Manual", "手動", "수동"), 13., MUTED)),
-            Control::Keys(keys) => card.child(
-                row()
-                    .flex_none()
-                    .gap(px(5.))
-                    .children(keys.iter().copied().map(keycap)),
-            ),
+            Control::Project(url) => {
+                return card
+                    .id(url)
+                    .role(Role::Link)
+                    .aria_label(item.title)
+                    .aria_description(url)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(card_hover()))
+                    .child(glyph(IconName::ExternalLink, 16., ACCENT))
+                    .on_click(move |_, _, cx| cx.open_url(url))
+                    .into_any_element();
+            }
             Control::Config => card.child(
                 row()
                     .flex_none()

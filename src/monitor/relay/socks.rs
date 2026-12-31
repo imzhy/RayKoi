@@ -1,7 +1,7 @@
 //! Xray creates an ephemeral UDP port per SOCKS5 UDP ASSOCIATE. Interpose
 //! another loopback socket so datagrams can be counted and cancelled with the
 //! associated control connection. All CONNECT destination bytes pass untouched.
-use super::Flow;
+use super::{Flow, target::Probe};
 use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr},
@@ -26,6 +26,7 @@ pub(super) async fn negotiate(
     client: &mut TcpStream,
     server: &mut TcpStream,
     flow: &Flow,
+    probe: &mut Probe,
 ) -> io::Result<Option<Association>> {
     let mut header = [0u8; 2];
     client.read_exact(&mut header).await?;
@@ -49,6 +50,9 @@ pub(super) async fn negotiate(
     if header != [5, 3] {
         server.write_all(&header).await?;
         flow.upload(2);
+        if header == [5, 1] {
+            *probe = Probe::Socks(Vec::new());
+        }
         return Ok(None);
     }
 
@@ -68,6 +72,11 @@ pub(super) async fn negotiate(
 
     let public = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let private = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    // Xray reports the UDP sender, sing-box reports the control connection.
+    flow.shared.routes.register(
+        super::Local::Udp(private.local_addr()?.port()),
+        &flow.meter.route,
+    );
     server
         .write_all(&frame(3, private.local_addr()?.port()))
         .await?;
@@ -122,17 +131,20 @@ impl Association {
             if src.ip() == peer && (self.client_port == 0 || src.port() == self.client_port) {
                 // Pin the source before forwarding the first packet.
                 self.public.connect(src).await?;
-                flow.upload(self.private.send(&up[..n]).await?);
+                let sent = self.private.send(&up[..n]).await?;
+                flow.datagram(&up[..sent], true);
                 break;
             }
         }
         loop {
             tokio::select! {
                 result = self.public.recv(&mut up) => {
-                    flow.upload(self.private.send(&up[..result?]).await?);
+                    let sent = self.private.send(&up[..result?]).await?;
+                    flow.datagram(&up[..sent], true);
                 }
                 result = self.private.recv(&mut down) => {
-                    flow.download(self.public.send(&down[..result?]).await?);
+                    let sent = self.public.send(&down[..result?]).await?;
+                    flow.datagram(&down[..sent], false);
                 }
             }
         }

@@ -13,7 +13,7 @@ import subprocess as sp
 import threading
 import time
 
-from desktop import NAV, SYSTEM_PROXY, open_ui, xdo, wait_for
+from desktop import NAV, SWITCH_FIRST, SYSTEM_PROXY, open_ui, xdo, wait_for
 from e2e import fixture, listening, process, timeout_handler
 
 
@@ -117,17 +117,17 @@ def run(args, lab, server):
         click(*NAV["feeds"])
         paste(feed)
         wait_for(lambda: len(read()["nodes"]) == 4, "Missing subscription nodes")
-        click(565, 143)
+        click(565, 79)
         shot("feeds")
         assert read()["auto_refresh"]
         before = profile.read_bytes()
         server.body = b"bad"
-        click(732, 228)
+        click(*SWITCH_FIRST)
         wait_for(lambda: server.hits == 2, "No refresh attempt")
         time.sleep(0.4)
         assert before == profile.read_bytes()
         print("PASS manual bulk import, Base64 subscription, failed update retained old nodes")
-        click(*NAV["nodes"])
+        click(*NAV["home"])
         # Simulate a failed desktop settings request without touching the host.
         with profile.with_name("proxy.lock").open("r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -138,13 +138,15 @@ def run(args, lab, server):
         wait_for(manual, "Did not apply system proxy")
         assert "auto_proxy" not in json.loads(settings.read_text())
         lab.check()
-        click(245, 274)
+        click(*NAV["nodes"])
+        click(245, 210)
         assert read()["selected"] == read()["nodes"][0]["id"], "Live name click switched nodes"
-        click(732, 274)
+        click(732, 210)
         wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Selection not saved")
         wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
         lab.check()
         shot("profiles")
+        click(*NAV["home"])
         # Finish a SOCKS greeting across the toggle to catch even a fast restart.
         with socket.create_connection(("127.0.0.1", lab.socks_port), timeout=3) as peer:
             peer.sendall(b"\x05\x01")
@@ -180,13 +182,15 @@ def run(args, lab, server):
         wait_for(lambda: len(read()["nodes"]) == 3, "Stale subscription not refreshed")
         assert read()["nodes"][2]["link"].endswith("刷新后的节点")
         assert read()["selected"] == data["selected"] and restored()
-        click(798, 228)
-        click(798, 228)
+        click(*NAV["nodes"])
+        click(798, 164)
+        click(798, 164)
         assert len(read()["nodes"]) == 2
         click(*NAV["feeds"])
-        click(798, 228)
-        click(798, 228)
+        click(798, 164)
+        click(798, 164)
         assert len(read()["nodes"]) == 1 and not read()["feeds"]
+        click(*NAV["home"])
         click(*SYSTEM_PROXY)
         wait_for(manual, "Could not enable system proxy after relaunch")
         lab.check()
@@ -198,18 +202,18 @@ def run(args, lab, server):
         paste(lab.link(sni="wrong.test.invalid"))
         wait_for(lambda: len(read()["nodes"]) == 2, "Missing alternate node")
         assert read()["selected"] == data["selected"]
-        click(732, 274)
+        click(732, 210)
         wait_for(lambda: read()["selected"] == read()["nodes"][1]["id"], "Switch failed")
         wait_for(lambda: listening(lab.http_port) and manual(), "Switch lost the system proxy")
         lab.check(allowed=False)
-        click(798, 274)
-        click(798, 274)
+        click(798, 210)
+        click(798, 210)
         wait_for(lambda: len(read()["nodes"]) == 1 and read()["selected"] == data["selected"],
                  "Deleting the active node did not select the remaining node")
         wait_for(lambda: listening(lab.http_port) and manual(), "Fallback lost the system proxy")
         lab.check()
-        click(798, 228)
-        click(798, 228)
+        click(798, 164)
+        click(798, 164)
         wait_for(lambda: not read()["nodes"] and read()["selected"] is None,
                  "Deleting the last node left a selection")
         wait_for(lambda: not listening(lab.http_port) and not listening(lab.socks_port) and restored(),
@@ -232,7 +236,7 @@ def run(args, lab, server):
         assert pref("", "mode") == "'none'"
         print("PASS automatic startup from first subscription")
 
-        # Give each loopback subscription a distinct URL and scroll past the first nine.
+        # Give each loopback subscription a distinct URL and scroll to the end.
         for count in range(2, 13):
             paste(f"{feed}&n={count}")
             wait_for(lambda: len(read()["feeds"]) == count, "Missing loopback subscription")

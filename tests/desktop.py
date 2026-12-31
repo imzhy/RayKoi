@@ -11,18 +11,18 @@ from e2e import fixture, listening, process, timeout_handler
 # Client coordinates at the default 860 × 704 X11 window size. Navigation
 # stays in the same place when the app language or tray availability changes.
 NAV = {
-    "nodes": (76, 66), "feeds": (76, 104), "routes": (76, 142),
-    "tools": (76, 180), "traffic": (76, 218), "logs": (76, 256),
-    "prefs": (76, 644),
+    "home": (76, 66), "nodes": (76, 104), "feeds": (76, 142), "routes": (76, 180),
+    "traffic": (76, 218), "logs": (76, 256), "prefs": (76, 644),
 }
 PREFS = {
-    "search": (260, 143), "appearance": (255, 185), "configuration": (255, 337),
-    "theme": (760, 191), "language": (760, 261), "minimize": (799, 447),
-    "proxy": (799, 563), "tun": (799, 633), "reload": (780, 620),
+    "search": (260, 79), "appearance": (255, 121), "configuration": (255, 235),
+    "open_source": (255, 273),
+    "theme": (760, 127), "language": (760, 197), "minimize": (799, 383),
+    "proxy": (799, 499), "tun": (799, 569), "reload": (780, 127),
 }
-THEME_OPTIONS = {"system": (760, 232), "light": (760, 263), "dark": (760, 293)}
-SWITCH_FIRST = (732, 228)
-SYSTEM_PROXY = (807, 81)  # Right side of the connection header on every page.
+THEME_OPTIONS = {"system": (760, 168), "light": (760, 199), "dark": (760, 229)}
+SWITCH_FIRST = (732, 164)
+SYSTEM_PROXY = (807, 81)  # Right side of the connection header on Home.
 
 
 def has_logo(image, left=0, top=0):
@@ -59,7 +59,7 @@ def xdo(*args):
 def settings_palette(window, dark):
     # The first settings card is translucent. Check each BGR channel, ignoring alpha.
     from Xlib import X
-    data = window.get_image(570, 190, 12, 6, X.ZPixmap, 0xffffffff).data
+    data = window.get_image(570, PREFS["theme"][1], 12, 6, X.ZPixmap, 0xffffffff).data
     pixels = (data[i:i + 3] for i in range(0, len(data), 4))
     return sum(max(pixel) < 100 if dark else min(pixel) > 160 for pixel in pixels) > 50
 

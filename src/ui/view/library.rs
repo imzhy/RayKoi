@@ -177,7 +177,7 @@ impl Dashboard {
                         .child(glyph(IconName::ChevronRight, 15., MUTED))
                         .on_click(cx.listener(|v, _, w, cx| {
                             v.toggle_tab(true);
-                            v.screen(Screen::Home, w, cx);
+                            v.screen(Screen::Library, w, cx);
                         })),
                     )
                     .child(
@@ -192,7 +192,7 @@ impl Dashboard {
                         )
                         .id("open")
                         .child(glyph(IconName::ChevronRight, 15., MUTED))
-                        .on_click(cx.listener(|v, _, w, cx| v.choose(false, w, cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.import_file(cx))),
                     ),
             )
     }
@@ -344,7 +344,7 @@ impl Dashboard {
                             13.,
                             INK,
                         ))
-                        .on_click(cx.listener(|v, _, w, cx| v.choose(false, w, cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.import_file(cx))),
                 );
         }
         toolbar.child(
@@ -397,7 +397,7 @@ impl Dashboard {
                 12.,
                 ACCENT,
             ));
-        } else if index == 1 || index == 4 {
+        } else if index == 1 {
             control = control.child(glyph(IconName::ChevronsUpDown, 12., FAINT));
         }
         control
@@ -465,11 +465,7 @@ impl Dashboard {
                 );
             }
             head = head
-                .child(row().w(px(cols.source)).child(self.sort_header(
-                    tr("分组", "Group", "グループ", "그룹"),
-                    4,
-                    cx,
-                )))
+                .child(text(tr("来源", "Source", "追加元", "출처"), 12., MUTED).w(px(cols.source)))
                 .child(row().w(px(LATENCY)).child(self.sort_header(
                     tr("延迟", "Latency", "遅延", "지연"),
                     2,
@@ -533,13 +529,11 @@ impl Dashboard {
             id = entry.id;
             selected = db.selected == Some(id) && !self.active_changed();
             let n = entry.node();
-            let group = db.groups.get(&id).cloned().unwrap_or_else(|| {
-                entry
-                    .feed
-                    .and_then(|id| db.feed(id))
-                    .map(|f| f.name())
-                    .unwrap_or_else(|| tr("手动导入", "Manual", "手動追加", "수동 추가").to_owned())
-            });
+            let source = entry
+                .feed
+                .and_then(|id| db.feed(id))
+                .map(|f| f.name())
+                .unwrap_or_else(|| tr("手动导入", "Manual", "手動追加", "수동 추가").to_owned());
             let protocol = n.label();
             let host = format!("{}:{}", n.address, n.port);
             let core = crate::engine::Core::for_node(&n).name();
@@ -585,13 +579,13 @@ impl Dashboard {
                 );
             }
             item = item.child(
-                text(group.clone(), 12., MUTED)
+                text(source.clone(), 12., MUTED)
                     .truncate()
                     .w(px(cols.source))
                     .pr(px(8.))
                     .flex_none()
                     .id(("source", id))
-                    .tooltip(move |w, cx| Tooltip::new(group.clone()).build(w, cx)),
+                    .tooltip(move |w, cx| Tooltip::new(source.clone()).build(w, cx)),
             );
             let score = self.extra.scores.get(&id).copied().unwrap_or_default();
             for (kind, reading, width) in [
@@ -629,7 +623,7 @@ impl Dashboard {
                             .build(w, cx)
                         })
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.test(Test::Network(Some(id)), cx);
+                            v.test(Some(id), cx);
                             cx.notify();
                         })),
                 )
@@ -706,6 +700,35 @@ impl Dashboard {
         )
     }
 
+    fn test_progress(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let run = self.extra.testing.as_ref()?;
+        let label = if *run.cancel.borrow() {
+            tr("正在取消…", "Canceling…", "キャンセル中…", "취소 중…")
+        } else {
+            tr("取消测试", "Cancel", "テストを中止", "테스트 취소")
+        };
+        Some(
+            row()
+                .gap(px(8.))
+                .child(mono(
+                    format!("{} / {}", run.done(), run.total()),
+                    13.,
+                    ACCENT,
+                ))
+                .child(pages::action(
+                    "cancel-tests",
+                    label,
+                    false,
+                    cx,
+                    |v, _, _| {
+                        if let Some(run) = &v.extra.testing {
+                            run.cancel.send_replace(true);
+                        }
+                    },
+                )),
+        )
+    }
+
     fn library_footer(&self, cx: &mut Context<Self>) -> Div {
         let db = &self.store.data;
         let mut footer = row()
@@ -743,7 +766,8 @@ impl Dashboard {
                 Language::Korean => format!("노드 {count}개"),
             };
             footer = footer.child(text(count, 12., MUTED));
-            if !self.busy() && !self.extra.tun && db.current().is_some_and(|e| e.feed.is_none()) {
+            if !self.busy() && !self.tun_enabled() && db.current().is_some_and(|e| e.feed.is_none())
+            {
                 footer = footer.child(separator()).child(
                     quiet()
                         .px(px(5.))
@@ -786,7 +810,7 @@ impl Dashboard {
                         .build(w, cx)
                     })
                     .on_click(cx.listener(|v, _, _, cx| {
-                        v.test(Test::Network(None), cx);
+                        v.test(None, cx);
                         cx.notify();
                     })),
                 );

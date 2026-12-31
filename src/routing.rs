@@ -219,8 +219,17 @@ impl Rules {
     pub fn verify(&self) -> Result<()> {
         self.parse().map(|_| ())
     }
-    pub fn start(&self, ports: Ports, link: &str) -> Result<Engine> {
-        let config = self.config(ports, link)?;
+    pub fn start(
+        &self,
+        reservations: [std::net::TcpListener; 2],
+        link: &str,
+        routes: crate::monitor::routes::Routes,
+    ) -> Result<Engine> {
+        let ports = Ports {
+            socks: reservations[0].local_addr()?.port(),
+            http: reservations[1].local_addr()?.port(),
+        };
+        let mut config = self.config(ports, link)?;
         let core = Core::from_config(&config);
         let binary = core.resolve()?;
         if self.needs_geo() {
@@ -228,7 +237,7 @@ impl Rules {
                 ensure!(binary.with_file_name(file).is_file(), "缺少分流文件 {file}");
             }
         }
-        Engine::start(&binary, &config, ports.socks, ports.http)
+        Engine::start_metered(&binary, &mut config, reservations, routes)
     }
     pub fn config(&self, ports: Ports, link: &str) -> Result<Value> {
         let mut config = if self.mode == Mode::Direct {

@@ -1,18 +1,32 @@
 //! Keep startup, process monitoring and shutdown off GPUI's event loop.
 use crate::{
     Ports,
-    monitor::{Managed, Snapshot, TrafficCounter},
+    monitor::{Managed, NodeKey, Snapshot, TrafficCounter},
     routing::Rules,
-    tun,
     watcher::Watcher,
 };
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
+
+// All modes keep the local HTTP/SOCKS listeners. Only one can take over
+// applications' traffic automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyMode {
+    Local,
+    System,
+    Tun,
+}
 
 pub enum Command {
     Start {
         link: String,
-        system_proxy: bool,
-        tun: bool,
+        node: Option<NodeKey>,
+        mode: ProxyMode,
         rules: Rules,
     },
     Disconnect(u64),
@@ -21,9 +35,9 @@ pub enum Command {
     Quit,
 }
 pub enum Event {
-    Running { pid: u32, system_proxy: bool },
+    Running { pid: u32, mode: ProxyMode },
     SystemProxyFailed { pid: u32, error: String },
-    Traffic(Snapshot),
+    Traffic(Snapshot, Instant),
     Stopped,
     Failed(String),
 }
@@ -33,46 +47,10 @@ pub struct Service {
     worker: Option<thread::JoinHandle<()>>,
 }
 
-enum Backend {
-    Local(Managed),
-    Tunnel(tun::Session, TrafficCounter),
-}
-impl Backend {
-    fn pid(&self) -> u32 {
-        match self {
-            Self::Local(m) => m.pid(),
-            Self::Tunnel(session, _) => session.pid(),
-        }
-    }
-    fn snapshot(&mut self) -> Option<Snapshot> {
-        match self {
-            Self::Local(m) => Some(m.snapshot()),
-            Self::Tunnel(session, meter) => {
-                session.totals().map(|(up, down)| meter.snapshot(up, down))
-            }
-        }
-    }
-    fn poll(&mut self) -> anyhow::Result<()> {
-        match self {
-            Self::Local(m) => m.poll(),
-            Self::Tunnel(session, _) => session.poll(),
-        }
-    }
-}
-impl Drop for Backend {
-    fn drop(&mut self) {
-        if let Self::Tunnel(session, meter) = self {
-            if let Some((up, down)) = session.totals() {
-                meter.snapshot(up, down);
-            }
-            session.stop();
-        }
-    }
-}
 #[derive(Default)]
 struct Session {
     proxy: Option<Watcher>,
-    engine: Option<Backend>,
+    engine: Option<Managed>,
 }
 
 impl Session {
@@ -95,53 +73,72 @@ impl Session {
         Ok(())
     }
     fn apply(&mut self, ports: Ports, command: Command) -> anyhow::Result<Event> {
-        let enabled = match command {
+        let mode = match command {
             Command::Start {
                 link,
-                system_proxy,
-                tun,
+                node,
+                mode,
                 rules,
             } => {
-                // Switching nodes reuses the existing system proxy snapshot.
+                // Restore the desktop settings before stopping the local core
+                // and waiting for elevation. A failed restore must abort TUN.
+                if mode == ProxyMode::Tun {
+                    let restored = if self.proxy.is_some() {
+                        self.set_system_proxy(ports, false)
+                    } else {
+                        // A previous restore may have left a recovery record.
+                        crate::watcher::recover()
+                    };
+                    if let Err(error) = restored {
+                        if let Some(engine) = &self.engine {
+                            return Ok(Event::SystemProxyFailed {
+                                pid: engine.pid(),
+                                error: error.to_string(),
+                            });
+                        }
+                        return Err(error);
+                    }
+                }
+                // Dropping a tunnel waits for its routes and sockets to be
+                // released before installing a new system proxy.
                 self.engine = None;
-                self.engine = Some(if tun {
-                    anyhow::ensure!(!system_proxy && self.proxy.is_none(), "请先关闭系统代理");
-                    Backend::Tunnel(
-                        tun::Session::start(&link, ports, &rules)?,
-                        TrafficCounter::new(),
-                    )
-                } else {
-                    Backend::Local(Managed::start(ports, |p| rules.start(p, &link))?)
-                });
-                system_proxy
+                self.engine = Some(Managed::start(
+                    ports,
+                    node,
+                    &link,
+                    &rules,
+                    mode == ProxyMode::Tun,
+                )?);
+                mode
             }
             Command::Disconnect(_) => unreachable!(),
             Command::SystemProxy(enabled) => {
                 anyhow::ensure!(
-                    !matches!(self.engine, Some(Backend::Tunnel(..))),
+                    !self.engine.as_ref().is_some_and(Managed::is_tunnel),
                     "TUN 已开启"
                 );
-                enabled
+                if enabled {
+                    ProxyMode::System
+                } else {
+                    ProxyMode::Local
+                }
             }
             Command::Stop | Command::Quit => {
                 self.stop()?;
                 return Ok(Event::Stopped);
             }
         };
-        let Some(pid) = self.engine.as_ref().map(Backend::pid) else {
+        let Some(pid) = self.engine.as_ref().map(Managed::pid) else {
             return Ok(Event::Stopped);
         };
         // A desktop settings error must not tear down the local listeners.
-        if let Err(error) = self.set_system_proxy(ports, enabled) {
+        if let Err(error) = self.set_system_proxy(ports, mode == ProxyMode::System) {
             return Ok(Event::SystemProxyFailed {
                 pid,
                 error: error.to_string(),
             });
         }
-        Ok(Event::Running {
-            pid,
-            system_proxy: self.proxy.is_some(),
-        })
+        Ok(Event::Running { pid, mode })
     }
     fn set_system_proxy(&mut self, ports: Ports, enabled: bool) -> anyhow::Result<()> {
         if enabled && self.proxy.is_none() {
@@ -163,26 +160,35 @@ impl Service {
         let worker = thread::Builder::new()
             .name("core-supervisor".into())
             .spawn(move || {
+                TrafficCounter::prune_expired();
                 let mut session = Session::default();
+                let mut next_sample = None;
                 loop {
                     // No timers or polling while the proxy is idle.
                     let command = if session.engine.is_some() {
-                        match inbox.recv_timeout(Duration::from_millis(950)) {
+                        // Keep the same deadline across commands and time spent reading counters.
+                        let deadline =
+                            *next_sample.get_or_insert_with(|| Instant::now() + SAMPLE_PERIOD);
+                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        {
                             Ok(command) => command,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let sampled_at = Instant::now();
+                                next_sample = Some(sampled_at + SAMPLE_PERIOD);
                                 if let Err(e) = session.check() {
                                     let _ = events.try_send(session.failed(e));
-                                } else if events.len() < 2
-                                    && let Some(data) =
-                                        session.engine.as_mut().and_then(Backend::snapshot)
+                                } else if let Some(data) =
+                                    session.engine.as_mut().map(Managed::snapshot)
+                                    && events.len() < 2
                                 {
-                                    let _ = events.try_send(Event::Traffic(data));
+                                    let _ = events.try_send(Event::Traffic(data, sampled_at));
                                 }
                                 continue;
                             }
                         }
                     } else {
+                        next_sample = None;
                         match inbox.recv() {
                             Ok(command) => command,
                             Err(_) => break,
@@ -191,8 +197,11 @@ impl Service {
                     if matches!(command, Command::Quit) {
                         break;
                     }
+                    if matches!(command, Command::Start { .. }) {
+                        next_sample = None;
+                    }
                     if let Command::Disconnect(id) = command {
-                        if let Some(Backend::Local(engine)) = session.engine.as_mut() {
+                        if let Some(engine) = session.engine.as_mut() {
                             engine.disconnect(id);
                         }
                         continue;
@@ -266,14 +275,14 @@ mod tests {
             assert_eq!(Core::from_config(&rules.config(ports, link)?), expected);
             let command = Command::Start {
                 link: link.into(),
-                system_proxy: false,
-                tun: false,
+                node: None,
+                mode: ProxyMode::Local,
                 rules,
             };
-            let Event::Running { pid, system_proxy } = session.apply(ports, command)? else {
+            let Event::Running { pid, mode } = session.apply(ports, command)? else {
                 panic!("the selected core did not start");
             };
-            assert!(!system_proxy);
+            assert_eq!(mode, ProxyMode::Local);
             assert_ne!(Some(pid), previous);
             previous = Some(pid);
             session.check()?;

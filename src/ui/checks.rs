@@ -7,35 +7,13 @@ use tokio::sync::watch;
 
 const MAX_WORKERS: usize = 4;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Test {
-    Latency,
-    Fastest,
-    Download,
-    Network(Option<Id>),
-}
-
-impl Test {
-    fn metrics(self) -> &'static [Kind] {
-        match self {
-            Self::Latency | Self::Fastest => &[Kind::Latency],
-            Self::Download => &[Kind::Download],
-            Self::Network(_) => &[Kind::Latency, Kind::Download],
-        }
-    }
-
-    fn jobs(self, db: &Catalog, visible: &[usize]) -> Vec<(Id, String)> {
-        visible
-            .iter()
-            .map(|&i| &db.nodes[i])
-            .filter(|n| match self {
-                Self::Download => Some(n.id) == db.selected,
-                Self::Network(Some(id)) => n.id == id,
-                _ => true,
-            })
-            .map(|n| (n.id, n.link.clone()))
-            .collect()
-    }
+fn test_jobs(db: &Catalog, visible: &[usize], target: Option<Id>) -> Vec<(Id, String)> {
+    visible
+        .iter()
+        .map(|&i| &db.nodes[i])
+        .filter(|n| target.is_none_or(|id| n.id == id))
+        .map(|n| (n.id, n.link.clone()))
+        .collect()
 }
 
 enum Update {
@@ -130,11 +108,11 @@ fn start_workers(
 }
 
 impl Dashboard {
-    pub(super) fn test(&mut self, test: Test, cx: &mut Context<Self>) {
+    pub(super) fn test(&mut self, target: Option<Id>, cx: &mut Context<Self>) {
         if self.extra.testing.is_some() {
             return;
         }
-        if self.extra.tun {
+        if self.tun_enabled() {
             self.fail(tr(
                 "请先关闭 TUN。",
                 "Turn off TUN first.",
@@ -143,8 +121,7 @@ impl Dashboard {
             ));
             return;
         }
-        let db = &self.store.data;
-        let jobs = test.jobs(db, &self.extra.visible);
+        let jobs = test_jobs(&self.store.data, &self.extra.visible, target);
         if jobs.is_empty() {
             self.fail(tr(
                 "筛选结果中没有待测节点",
@@ -155,7 +132,6 @@ impl Dashboard {
             return;
         }
         self.pending_delete = None;
-        let metrics = test.metrics();
         let (cancel, worker_cancel) = watch::channel(false);
         let jobs: Arc<[_]> = jobs.into();
         let targets = jobs.clone();
@@ -165,7 +141,7 @@ impl Dashboard {
                 return;
             }
             let mut session = probe::Session::open(&targets[index].1).ok();
-            for &kind in metrics {
+            for kind in [Kind::Latency, Kind::Download] {
                 if *cancel.borrow() || tx.is_closed() {
                     return;
                 }
@@ -188,8 +164,7 @@ impl Dashboard {
             ));
             return;
         }
-        let selected = db.selected;
-        self.extra.testing = Some(RunningTest::new(jobs.clone(), cancel));
+        self.extra.testing = Some(RunningTest::new(jobs, cancel));
         self.notice(tr(
             "正在测试连接…",
             "Testing connections…",
@@ -198,23 +173,19 @@ impl Dashboard {
         ));
         cx.spawn(async move |this, cx| {
             let mut passed = false;
-            let mut candidates = Vec::new();
             while let Ok(update) = rx.recv().await {
                 if this
                     .update(cx, |v, cx| {
                         let Some(run) = &mut v.extra.testing else { return };
                         match update {
-                            Update::Started(index) => run.advance(index, Some(metrics[0])),
+                            Update::Started(index) => run.advance(index, Some(Kind::Latency)),
                             Update::Measured(index, kind, result) => {
-                                let next = (Some(&kind) != metrics.last()).then_some(Kind::Download);
+                                let next = (kind == Kind::Latency).then_some(Kind::Download);
                                 run.advance(index, next);
-                                let (id, link) = &jobs[index];
+                                let (id, link) = &run.jobs[index];
                                 if v.store.data.nodes.iter().any(|n| n.id == *id && &n.link == link) {
                                     v.extra.scores.entry(*id).or_default().record(kind, result);
                                     passed |= result.is_some();
-                                    if test == Test::Fastest && let Some(ms) = result {
-                                        candidates.push((ms, index));
-                                    }
                                 }
                             }
                         }
@@ -228,10 +199,6 @@ impl Dashboard {
             let _ = this.update(cx, |v, cx| {
                 let Some(run) = v.extra.testing.take() else { return };
                 v.reindex();
-                let best = candidates.into_iter().filter(|&(_, index)| {
-                    let (id, link) = &jobs[index];
-                    v.store.data.nodes.iter().any(|n| n.id == *id && &n.link == link)
-                }).min();
                 if *run.cancel.borrow() {
                     v.notice(tr(
                         "已取消测速",
@@ -239,10 +206,6 @@ impl Dashboard {
                         "速度テストをキャンセルしました。",
                         "속도 테스트를 취소했습니다.",
                     ));
-                } else if let Some((_, index)) = best && v.store.data.selected == selected && !v.busy() {
-                    v.select(jobs[index].0);
-                    v.reveal();
-                    v.extra.screen = Screen::Home;
                 } else if passed {
                     v.notice(tr(
                         "测试完成，请在节点列表查看结果。",
@@ -267,7 +230,7 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, Kind, MAX_WORKERS, RunningTest, Test, start_workers, watch};
+    use super::{Catalog, Kind, MAX_WORKERS, RunningTest, start_workers, test_jobs, watch};
 
     #[test]
     fn network_tests_use_the_filtered_order_or_the_requested_row() {
@@ -279,21 +242,15 @@ mod tests {
         );
         let visible: Vec<_> = (1..14).rev().collect();
         let target = db.nodes[11].id;
-        let all = Test::Network(None);
-        let one = Test::Network(Some(target));
-        let jobs = all.jobs(&db, &visible);
+        let jobs = test_jobs(&db, &visible, None);
         assert_eq!(jobs.len(), 13);
         assert_eq!(jobs[0].0, db.nodes[13].id);
         assert_eq!(jobs[12].0, db.nodes[1].id);
-        assert_eq!(one.jobs(&db, &visible), vec![jobs[2].clone()]);
-        assert!(one.jobs(&db, &[0]).is_empty());
-        for test in [all, one] {
-            assert_eq!(test.metrics(), &[Kind::Latency, Kind::Download]);
-        }
-        assert_eq!(db.selected, Some(db.nodes[0].id));
-        assert!(Test::Download.jobs(&db, &visible).is_empty());
-        assert_eq!(Test::Download.metrics(), &[Kind::Download]);
-        assert_eq!(Test::Fastest.metrics(), &[Kind::Latency]);
+        assert_eq!(
+            test_jobs(&db, &visible, Some(target)),
+            vec![jobs[2].clone()]
+        );
+        assert!(test_jobs(&db, &[0], Some(target)).is_empty());
     }
 
     #[test]
@@ -301,7 +258,7 @@ mod tests {
         let mut db = Catalog::default();
         db.manual(vec!["first".into(), "second".into(), "third".into()]);
         let (cancel, rx) = watch::channel(false);
-        let mut run = RunningTest::new(Test::Network(None).jobs(&db, &[0, 1, 2]).into(), cancel);
+        let mut run = RunningTest::new(test_jobs(&db, &[0, 1, 2], None).into(), cancel);
         let (a, b) = (db.nodes[0].id, db.nodes[1].id);
         run.advance(0, Some(Kind::Latency));
         run.advance(1, Some(Kind::Latency));

@@ -60,12 +60,14 @@ pub struct Catalog {
     pub selected: Option<Id>,
     pub nodes: Vec<Entry>,
     pub feeds: Vec<Feed>,
-    // Older clients require this field in profiles and backups. Always write
+    // Older clients require this field in profiles. Always write
     // false and never import a previous session's system proxy choice.
     #[serde(rename = "auto_proxy", skip_deserializing)]
     legacy_auto_proxy: bool,
     pub auto_refresh: bool,
-    pub groups: HashMap<Id, String>,
+    // Preserve existing labels for older clients that read the same profile.
+    #[serde(rename = "groups")]
+    legacy_groups: HashMap<Id, String>,
     pub rules: crate::routing::Rules,
     #[serde(default)]
     pub language: LanguageChoice,
@@ -74,7 +76,7 @@ pub struct Catalog {
     pub minimize: bool,
 }
 
-fn identity(link: &str) -> &str {
+pub(crate) fn identity(link: &str) -> &str {
     link.split_once('#').map_or(link, |(key, _)| key)
 }
 
@@ -91,13 +93,17 @@ impl Catalog {
             ensure!(ids.insert(f.id) && urls.insert(&f.url), "订阅记录重复");
             subscription::validate(&f.url)?;
         }
-        let node_ids: HashSet<_> = self.nodes.iter().map(|n| n.id).collect();
-        ensure!(
-            self.groups.iter().all(|(id, name)| node_ids.contains(id)
-                && name.chars().count() <= 48
-                && !name.chars().any(char::is_control)),
-            "节点分组无效"
-        );
+        if !self.legacy_groups.is_empty() {
+            let node_ids: HashSet<_> = self.nodes.iter().map(|n| n.id).collect();
+            ensure!(
+                self.legacy_groups.iter().all(|(id, name)| {
+                    node_ids.contains(id)
+                        && name.chars().count() <= 48
+                        && !name.chars().any(char::is_control)
+                }),
+                "旧版节点标签无效"
+            );
+        }
         let mut keys = HashSet::new();
         for n in &self.nodes {
             ensure!(
@@ -195,21 +201,24 @@ impl Catalog {
             }
         });
         self.nodes.splice(pos..pos, fresh);
-        self.trim_groups();
+        self.trim_legacy_groups();
         if self.current().is_none() {
             self.selected = Some(self.nodes[pos].id);
         }
         Ok(())
     }
 
-    fn trim_groups(&mut self) {
+    fn trim_legacy_groups(&mut self) {
+        if self.legacy_groups.is_empty() {
+            return;
+        }
         let keep: HashSet<_> = self.nodes.iter().map(|n| n.id).collect();
-        self.groups.retain(|id, _| keep.contains(id));
+        self.legacy_groups.retain(|id, _| keep.contains(id));
     }
     pub fn remove(&mut self, id: Id) {
         self.nodes.retain(|n| n.id != id && n.feed != Some(id));
         self.feeds.retain(|f| f.id != id);
-        self.trim_groups();
+        self.trim_legacy_groups();
         if self.current().is_none() {
             self.selected = self.nodes.first().map(|n| n.id);
         }
@@ -254,16 +263,21 @@ mod tests {
     }
 
     #[test]
-    fn preserve_groups_on_refresh() -> Result<()> {
+    fn old_profile_labels_round_trip_for_retained_nodes() -> Result<()> {
         let mut data = Catalog::default();
         let url = "https://feed.example/test".to_string();
         data.replace_feed(url.clone(), vec![link(1), link(2)])?;
         let id = data.selected.unwrap();
-        data.groups.insert(id, "work".into());
+        let mut saved = serde_json::to_value(&data)?;
+        saved["groups"][id.to_string()] = "work".into();
+        let mut data: Catalog = serde_json::from_value(saved)?;
         data.replace_feed(url.clone(), vec![link(2), link(1) + "new"])?;
-        assert_eq!(data.groups.get(&id).unwrap(), "work");
+        assert_eq!(
+            serde_json::to_value(&data)?["groups"][id.to_string()],
+            "work"
+        );
         data.replace_feed(url, vec![link(2)])?;
-        assert!(data.groups.is_empty());
+        assert!(data.legacy_groups.is_empty());
         data.verify()
     }
     #[test]

@@ -12,10 +12,6 @@ use std::{
 pub(super) struct Process(Option<Child>);
 
 impl Process {
-    pub(super) fn id(&self) -> u32 {
-        self.0.as_ref().map(Child::id).unwrap_or_default()
-    }
-
     pub(super) fn alive(&mut self) -> Result<bool> {
         Ok(match self.0.as_mut() {
             Some(child) => child.try_wait()?.is_none(),
