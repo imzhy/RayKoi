@@ -107,13 +107,17 @@ python3 scripts/installers.py 0.4.1-alpha --appimage > dist/RayKoi-SHA256SUMS-0.
 
 ### 发布可供客户端升级的版本
 
-本文的构建示例使用预发布版本 `0.4.1-alpha`，在 GitHub 发布时使用标签 `v0.4.1-alpha` 并勾选 **Set as a pre-release**。DEB 文件名保留 `-alpha`，包内版本使用 `0.4.1~alpha`，以便升级到正式版 `0.4.1`。发布正式版时按以下步骤操作。
+首次安装、在线升级和离线升级共用同一组发行包。`scripts/installers.py` 支持正式版 `X.Y.Z` 和带 `-alpha`、`-beta`、`-alpha.N`、`-beta.N` 后缀的版本。DEB 文件名保留原版本号，包内版本将 `-` 替换为 `~`，例如 `0.4.1~beta.2` 可升级到 `0.4.1`。
 
-1. 更新 `Cargo.toml` 的软件版本和 `Cargo.lock` 中的对应记录，按上文重新构建并检查产物。在 `imzhy/RayKoi` 创建 GitHub Release 草稿，标签使用与软件一致的 `vX.Y.Z` 或 `X.Y.Z`。
-2. 按打包脚本的原始名称上传各平台发行包及 `RayKoi-SHA256SUMS-X.Y.Z`。清单中每行写入 64 位 SHA-256 十六进制值、两个空格和准确的文件名。应只列入本次发布的实际产物，上传前核对校验值。
-3. 上传完成后将其发布为最新正式版。客户端查询 [最新发行版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，只提示高于当前版本的正式版。单独推送 Git 标签、草稿或预发布版均不会触发升级。
+1. 更新 `Cargo.toml` 的软件版本和 `Cargo.lock` 中的对应记录，按上文重新构建并检查产物。在 `imzhy/RayKoi` 创建 GitHub Release 草稿，标签使用完整版本号，可加 `v` 前缀，例如 `v0.4.1-alpha`。
+2. 按原名上传各平台发行包及 `RayKoi-SHA256SUMS-<版本>`。清单中每行写入 64 位 SHA-256 十六进制值、两个空格和准确的文件名。应只列入本次发布的实际产物，上传前核对校验值。
+3. 发布 Alpha 或 Beta 版时勾选 **Set as a pre-release**，发布正式版时设为最新正式版。单独推送 Git 标签或保存草稿不会触发升级。
 
-客户端只下载与当前安装格式匹配的 x64 包。若同时有 [GitHub 文件摘要](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 和清单，两者的 SHA-256 必须一致。缺少其中一项时使用另一项，两项都缺失时仅提供发布页入口。校验值和包来自同一仓库，校验可发现文件损坏，无法防止发布账号失陷。
+正式版渠道只查询[最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。测试版渠道分页查询 `/releases`，按 SemVer 优先级从正式版、Alpha 和 Beta 中选出最高版本。仅当其高于当前版本时才提示更新，单独变更构建元数据不会触发升级。Alpha 和 Beta 构建始终使用测试版渠道。
+
+在线升级只下载与当前安装格式匹配的 x64 包。若同时有 [GitHub 文件摘要](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 和清单，两者的 SHA-256 必须一致。缺少其中一项时使用另一项，两项都缺失时仅提供发布页入口。离线升级允许只选安装包，同目录存在对应清单时必须校验通过。校验可发现文件损坏，无法证明包和清单的来源可信。
+
+验收时请在隔离环境中分别测试[在线和离线升级](usage.md#软件更新)，确认取消倒计时后可复用安装包，升级成功后从原路径重启。Windows 安装版使用 `/S` 静默安装，DEB 通过 `pkexec` 调用 `dpkg`，AppImage 替换原文件。便携包仅替换发行包中的文件，增减打包内容时请同步检查 `src/update/portable.rs` 中允许更新的文件列表。
 
 ### Windows 安装验收清单
 
@@ -132,6 +136,16 @@ Windows 安装验收还需要一份安装内容的校验清单。可在构建机
 )
 ```
 
+## 配置迁移
+
+配置版本独立于软件版本。`Store::open` 持有实例锁后调用 [迁移入口](../src/store/migrations.rs)。V1 为当前格式的基线，初始化偏好文件，节点库在首次保存时创建。现有文件必须符合当前格式才能登记 V1。不对更早的 Alpha 格式做转换。
+
+1. 在 `src/store/migrations/` 新增独立的 `v002_描述.rs`，随后按序递增。在模块中实现 `pub(super) fn apply(files: &mut Documents) -> anyhow::Result<()>`。输入为内存中的 UTF-8 JSON 字节。处理缺失的节点库，保留未变动的内容，不直接写盘。Windows 节点库由存储层负责解密和重新加密。
+2. 在 `src/store/migrations.rs` 声明模块并向 `MIGRATIONS` 末尾追加记录。版本必须从 1 连续递增。描述、`include_str!` 引用的迁移源码和执行函数必须对应。已发布的迁移保持不变，修正通过新增迁移完成。
+3. 为已有数据、空目录、重复启动和失败场景补充测试。迁移全部通过当前格式校验后才提交。先写入 `schema-pending.json`，按节点库、偏好文件、历史记录的顺序原子替换变更文件，最后清除待提交记录。中途退出后按文件摘要继续，发现外部修改时停止并保留文件。
+
+`schema-history.json` 记录版本、描述、迁移文件的 SHA-256 和执行时间。启动时按顺序核对记录，拒绝校验值不符、版本缺失或客户端不认识的高版本。迁移版本只管理节点库和偏好设置，运行锁、代理恢复记录及流量由各自模块负责。
+
 ## 验证
 
 在开发环境运行源码测试。
@@ -140,6 +154,7 @@ Windows 安装验收还需要一份安装内容的校验清单。可在构建机
 cargo fmt --check
 cargo test --locked
 cargo test --locked --no-default-features
+python3 tests/installer.py
 RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked xray_accepts_generated_outbounds -- --ignored
 RAYKOI_TEST_XRAY="$PWD/target/linux/xray" cargo test --locked tun::tests -- --include-ignored
 RAYKOI_TEST_SING_BOX="$PWD/target/linux/sing-box" cargo test --locked sing_box_checks_split_and_tun -- --ignored
@@ -224,6 +239,8 @@ try {
 ```
 
 本机回环和虚拟桌面测试无法覆盖真实节点、各厂商显卡驱动和完整的桌面会话。TUN 的授权、实际路由、异常清理及系统代理恢复还需在获准的目标设备上分别验收。
+
+验证[退出和重新启动](usage.md#退出和重新启动)时，分别在系统代理开启、TUN 开启、两者关闭的状态下正常退出。核对系统代理原值、虚拟网卡和路由是否已还原，再分别通过手动启动、登录启动和升级重启确认模式恢复。取消 TUN 授权或模拟恢复失败时，应回到本地代理，两个开关均保持关闭。
 
 ## 第三方组件
 

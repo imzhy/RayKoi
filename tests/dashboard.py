@@ -13,7 +13,8 @@ import time
 from Xlib import X, display
 
 from desktop import (
-    NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, THEME_OPTIONS, open_ui, settings_palette, wait_for, xdo,
+    NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, THEME_OPTIONS, open_ui, settings_palette, switch_off,
+    wait_for, xdo,
 )
 from e2e import fixture, listening, process, timeout_handler
 
@@ -88,7 +89,6 @@ def run(args, lab):
         return traffic_dir / (hashlib.sha256(identity).hexdigest() + ".json")
 
     def assert_unmetered():
-        assert not profile.with_name("traffic.v2.json").exists()
         assert not list(traffic_dir.glob("*.json")), "Counted direct or blocked traffic"
 
     def paste(content):
@@ -150,11 +150,6 @@ def run(args, lab):
         patch = window.get_image(x - 12, y - 4, 12, 8, X.ZPixmap, 0xffffffff)
         return patch.data.count(bytes.fromhex("af5928")) > 50
 
-    def switch_off(window, x, y):
-        # An inactive settings switch has a gray knob at its left end.
-        patch = window.get_image(x - 18, y - 6, 16, 12, X.ZPixmap, 0xffffffff)
-        return patch.data.count(bytes.fromhex("796b62")) > 50
-
     def speed_curves(window):
         # The 1 px strokes blend with the background. Check the hue of both
         # traces inside the plot, clear of legends, axes and the zero baseline.
@@ -184,11 +179,14 @@ def run(args, lab):
         win = open_ui(gui)
         wait_indicator(10, NAV["home"][1])
         shot("home")
+        click(699, 17)  # GitHub, immediately left of the three window controls.
+        wait_for(lambda: opened.exists() and opened.read_text().strip() ==
+                 "https://github.com/imzhy/RayKoi", "Title bar did not open the RayKoi repository")
         select(*NAV["routes"])
         shot("routes")
         select_route(434, 130)
         click(773, 81)
-        wait_for(lambda: profile.exists() and read()["rules"]["mode"] == "Direct",
+        wait_for(lambda: preferences().get("rules", {}).get("mode") == "Direct",
                  "Direct mode was not saved")
         wait_running("Saving Direct without a node did not start the proxy")
         lab.check()
@@ -222,9 +220,9 @@ def run(args, lab):
         click(400, 523)
         xdo("type", "127.0.0.1")
         click(773, 81)
-        wait_for(lambda: read()["rules"]["internal_dns"] == "127.0.0.1",
+        wait_for(lambda: preferences()["rules"]["internal_dns"] == "127.0.0.1",
                  "Direct DNS was not saved")
-        assert read()["rules"]["mode"] == "China"
+        assert preferences()["rules"]["mode"] == "China"
         wait_running("Geo/DNS config rejected")
         time.sleep(1.0)
         select(*NAV["nodes"])
@@ -235,7 +233,7 @@ def run(args, lab):
         select(*NAV["routes"])
         select_route(279, 130)
         click(773, 81)
-        wait_for(lambda: read()["rules"]["mode"] == "Proxy", "Proxy mode was not saved")
+        wait_for(lambda: preferences()["rules"]["mode"] == "Proxy", "Proxy mode was not saved")
         wait_running("Applying Proxy mode did not restart the local proxy")
         select(*NAV["home"])
         # Start the graph at rest and let the previous session flush.
@@ -251,15 +249,15 @@ def run(args, lab):
         select(*NAV["prefs"])
         wait_indicator(187, PREFS["appearance"][1])
         shot("settings")
-        assert preferences()["language"] == "system"
-        assert preferences()["theme"] == "system" and "dark" not in preferences()
-        assert "nodes" not in preferences() and "feeds" not in preferences()
-        assert "auto_proxy" not in preferences()
+        saved = preferences()
+        assert saved["language"] == "system" and saved["theme"] == "system"
+        assert saved["auto_check_updates"] is False and saved["update_channel"] == "stable"
+        assert "nodes" not in saved and "feeds" not in saved
         wait_window(lambda w: switch_on(w, *PREFS["proxy"]), "Settings lost system proxy state")
         click(*PREFS["proxy"])
         wait_window(lambda w: switch_off(w, *PREFS["proxy"]), "System proxy switch stayed on")
         wait_for(lambda: proxy_mode() == b"'none'", "Settings did not restore system proxy")
-        assert "auto_proxy" not in preferences()
+        assert preferences() == saved, "Toggling the system proxy rewrote preferences"
         wait_running("Turning off system proxy also stopped the local proxy")
         xdo("key", "ctrl+f")
         xdo("type", "tun")

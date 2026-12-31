@@ -64,6 +64,13 @@ def settings_palette(window, dark):
     return sum(max(pixel) < 100 if dark else min(pixel) > 160 for pixel in pixels) > 50
 
 
+def switch_off(window, x, y):
+    # An inactive settings switch has a gray knob at its left end.
+    from Xlib import X
+    patch = window.get_image(x - 18, y - 6, 16, 12, X.ZPixmap, 0xffffffff)
+    return patch.data.count(bytes.fromhex("796b62")) > 50
+
+
 def open_ui(child):
     # Mapping the X11 window can precede the first software-rendered frame.
     from Xlib import X, display

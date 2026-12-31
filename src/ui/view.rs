@@ -49,7 +49,7 @@ impl Dashboard {
             .gap(px(11.))
             .child(glyph(icon, 16., MUTED))
             .child(text(label, 14., INK));
-        if screen == Screen::Preferences && self.extra.updates.release.is_some() {
+        if screen == Screen::Preferences && self.extra.updates.has_update() {
             item = item.child(div().flex_1()).child(bold(
                 tr("有更新", "Update", "更新あり", "업데이트"),
                 12.,
@@ -73,7 +73,7 @@ impl Dashboard {
                 v.toggle_tab(feeds);
             }
             v.screen(screen, w, cx);
-            if screen == Screen::Preferences && v.extra.updates.release.is_some() {
+            if screen == Screen::Preferences && v.extra.updates.has_update() {
                 v.extra.settings.anchor = Some(settings::UPDATE_SECTION);
                 v.extra
                     .settings
@@ -89,7 +89,15 @@ impl Dashboard {
             .h_full()
             .gap(px(5.))
             .child(img(crate::icon::TITLE.clone()).size(px(32.)))
-            .child(bold("RayKoi", 16., INK));
+            .child(bold("RayKoi", 16., INK))
+            .children(crate::update::preview_label().map(|label| {
+                bold(label, 11., ACCENT)
+                    .ml(px(2.))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(rgb(SELECTED))
+            }));
 
         // The bar owns dragging and double-clicks. Interactive children occlude
         // its drag hitbox so Windows can also hit-test the caption buttons.
@@ -115,7 +123,28 @@ impl Dashboard {
                 tr("最大化", "Maximize", "最大化", "최대화"),
             )
         };
-        let mut controls = row().flex_none().h_full().items_start();
+        let hint = tr(
+            "在 GitHub 上查看 RayKoi",
+            "View RayKoi on GitHub",
+            "GitHub で RayKoi を表示",
+            "GitHub에서 RayKoi 보기",
+        );
+        let github = quiet_with_hover(LINE)
+            .w(px(46.))
+            .h(px(34.))
+            .id("github")
+            .role(Role::Link)
+            .aria_label(hint)
+            .aria_description(env!("CARGO_PKG_REPOSITORY"))
+            .occlude()
+            .child(glyph(IconName::Github, 18., INK))
+            .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+                cx.open_url(env!("CARGO_PKG_REPOSITORY"));
+            });
+        let mut controls = row().flex_none().h_full().items_start().child(github);
         for (id, area, icon, hint) in [
             (
                 "minimize-control",
@@ -494,6 +523,13 @@ impl Dashboard {
 
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke;
+        if self.extra.updates.seconds_left(Instant::now()).is_some() {
+            if key.key == "escape" {
+                self.extra.updates.cancel_countdown();
+                cx.notify();
+            }
+            return;
+        }
         if self.extra.screen == Screen::Preferences {
             self.settings_key(e, window, cx);
             return;
@@ -614,6 +650,13 @@ impl Render for Dashboard {
                 )));
         }
         let width = (viewport.width - frame.left - frame.right).as_f32();
+        let countdown = self.extra.updates.seconds_left(Instant::now());
+        if countdown.is_some() {
+            self.start_countdown(cx);
+            if !self.focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
         shell
             .text_color(rgb(INK))
             .font_family(current().font())
@@ -622,5 +665,6 @@ impl Render for Dashboard {
             .child(self.title_bar(window, cx))
             .child(self.main_panel(width, panel, cx))
             .child(self.footer(cx))
+            .children(countdown.map(|seconds| self.update_dialog(seconds, cx)))
     }
 }

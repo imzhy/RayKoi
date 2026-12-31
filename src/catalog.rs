@@ -18,6 +18,7 @@ pub fn now() -> u64 {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub id: Id,
     pub feed: Option<Id>,
@@ -31,6 +32,7 @@ impl Entry {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Feed {
     pub id: Id,
     pub url: String,
@@ -54,31 +56,45 @@ pub enum ThemeChoice {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Preview,
+}
+
+impl UpdateChannel {
+    pub fn is_stable(&self) -> bool {
+        *self == Self::Stable
+    }
+}
+
 fn default_auto_check_updates() -> bool {
     true
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Catalog {
     next: Id,
     pub selected: Option<Id>,
     pub nodes: Vec<Entry>,
     pub feeds: Vec<Feed>,
-    // Older clients require this field in profiles. Always write
-    // false and never import a previous session's system proxy choice.
-    #[serde(rename = "auto_proxy", skip_deserializing)]
-    legacy_auto_proxy: bool,
+    // Preferences are loaded from settings.json separately.
+    #[serde(skip)]
     pub auto_refresh: bool,
-    #[serde(default = "default_auto_check_updates")]
+    #[serde(skip, default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
-    // Preserve existing labels for older clients that read the same profile.
-    #[serde(rename = "groups")]
-    legacy_groups: HashMap<Id, String>,
+    #[serde(skip)]
+    pub update_channel: UpdateChannel,
+    #[serde(skip)]
     pub rules: crate::routing::Rules,
-    #[serde(default)]
+    #[serde(skip)]
     pub language: LanguageChoice,
-    #[serde(default)]
+    #[serde(skip)]
     pub theme: ThemeChoice,
+    #[serde(skip)]
     pub minimize: bool,
 }
 
@@ -89,10 +105,9 @@ impl Default for Catalog {
             selected: None,
             nodes: Vec::new(),
             feeds: Vec::new(),
-            legacy_auto_proxy: false,
             auto_refresh: false,
             auto_check_updates: default_auto_check_updates(),
-            legacy_groups: HashMap::new(),
+            update_channel: UpdateChannel::default(),
             rules: Default::default(),
             language: Default::default(),
             theme: Default::default(),
@@ -117,17 +132,6 @@ impl Catalog {
         for f in &self.feeds {
             ensure!(ids.insert(f.id) && urls.insert(&f.url), "订阅记录重复");
             subscription::validate(&f.url)?;
-        }
-        if !self.legacy_groups.is_empty() {
-            let node_ids: HashSet<_> = self.nodes.iter().map(|n| n.id).collect();
-            ensure!(
-                self.legacy_groups.iter().all(|(id, name)| {
-                    node_ids.contains(id)
-                        && name.chars().count() <= 48
-                        && !name.chars().any(char::is_control)
-                }),
-                "旧版节点标签无效"
-            );
         }
         let mut keys = HashSet::new();
         for n in &self.nodes {
@@ -226,24 +230,15 @@ impl Catalog {
             }
         });
         self.nodes.splice(pos..pos, fresh);
-        self.trim_legacy_groups();
         if self.current().is_none() {
             self.selected = Some(self.nodes[pos].id);
         }
         Ok(())
     }
 
-    fn trim_legacy_groups(&mut self) {
-        if self.legacy_groups.is_empty() {
-            return;
-        }
-        let keep: HashSet<_> = self.nodes.iter().map(|n| n.id).collect();
-        self.legacy_groups.retain(|id, _| keep.contains(id));
-    }
     pub fn remove(&mut self, id: Id) {
         self.nodes.retain(|n| n.id != id && n.feed != Some(id));
         self.feeds.retain(|f| f.id != id);
-        self.trim_legacy_groups();
         if self.current().is_none() {
             self.selected = self.nodes.first().map(|n| n.id);
         }
@@ -259,33 +254,36 @@ mod tests {
         )
     }
     #[test]
-    fn legacy_selection_keeps_the_node_only() -> Result<()> {
-        let mut db = Catalog::default();
-        db.manual(vec![link(1)]);
-        let mut saved = serde_json::to_value(&db)?;
-        saved["auto_proxy"] = true.into();
+    fn profile_round_trip_preserves_nodes_and_selection_only() -> Result<()> {
+        let mut data = Catalog {
+            auto_check_updates: false,
+            update_channel: UpdateChannel::Preview,
+            theme: ThemeChoice::Dark,
+            ..Catalog::default()
+        };
+        data.replace_feed("https://feed.example/test".into(), vec![link(1)])?;
+        data.manual(vec![link(2)]);
+        data.selected = Some(data.nodes[1].id);
+        let saved = serde_json::to_value(&data)?;
+        assert_eq!(saved.as_object().unwrap().len(), 4);
+        assert_eq!(saved["next"], data.next);
+        assert_eq!(saved["selected"], data.selected.unwrap());
+        assert_eq!(saved["nodes"][1]["link"], link(2));
+        assert_eq!(saved["feeds"][0]["url"], data.feeds[0].url);
         let restored: Catalog = serde_json::from_value(saved)?;
-        assert_eq!(restored.selected, db.selected);
-        assert_eq!(serde_json::to_value(&restored)?["auto_proxy"], false);
-        Ok(())
-    }
-
-    #[test]
-    fn old_profiles_enable_update_checks() -> Result<()> {
-        let mut saved = serde_json::to_value(Catalog::default())?;
-        saved.as_object_mut().unwrap().remove("auto_check_updates");
-        let mut restored: Catalog = serde_json::from_value(saved)?;
+        assert_eq!(restored.current().unwrap().link, link(2));
         assert!(restored.auto_check_updates);
-        restored.auto_check_updates = false;
-        let saved = serde_json::to_value(restored)?;
-        assert!(!serde_json::from_value::<Catalog>(saved)?.auto_check_updates);
-        Ok(())
+        assert_eq!(restored.update_channel, UpdateChannel::Stable);
+        assert_eq!(restored.theme, ThemeChoice::System);
+        restored.verify()
     }
 
     #[test]
-    fn incomplete_saved_settings_are_rejected() -> Result<()> {
-        let saved = serde_json::to_value(Catalog::default())?;
-        for field in ["groups", "rules", "minimize"] {
+    fn profile_rejects_missing_or_unknown_fields() -> Result<()> {
+        let mut data = Catalog::default();
+        data.replace_feed("https://feed.example/test".into(), vec![link(1)])?;
+        let saved = serde_json::to_value(data)?;
+        for field in ["next", "nodes", "feeds"] {
             let mut partial = saved.clone();
             partial.as_object_mut().unwrap().remove(field);
             assert!(
@@ -293,30 +291,14 @@ mod tests {
                 "{field}"
             );
         }
-        let mut partial = saved;
-        partial["rules"].as_object_mut().unwrap().remove("mode");
-        assert!(serde_json::from_value::<Catalog>(partial).is_err());
+        for pointer in ["", "/nodes/0", "/feeds/0"] {
+            let mut extra = saved.clone();
+            extra.pointer_mut(pointer).unwrap()["theme"] = "dark".into();
+            assert!(serde_json::from_value::<Catalog>(extra).is_err());
+        }
         Ok(())
     }
 
-    #[test]
-    fn old_profile_labels_round_trip_for_retained_nodes() -> Result<()> {
-        let mut data = Catalog::default();
-        let url = "https://feed.example/test".to_string();
-        data.replace_feed(url.clone(), vec![link(1), link(2)])?;
-        let id = data.selected.unwrap();
-        let mut saved = serde_json::to_value(&data)?;
-        saved["groups"][id.to_string()] = "work".into();
-        let mut data: Catalog = serde_json::from_value(saved)?;
-        data.replace_feed(url.clone(), vec![link(2), link(1) + "new"])?;
-        assert_eq!(
-            serde_json::to_value(&data)?["groups"][id.to_string()],
-            "work"
-        );
-        data.replace_feed(url, vec![link(2)])?;
-        assert!(data.legacy_groups.is_empty());
-        data.verify()
-    }
     #[test]
     fn update_preserves_selection_and_manual_nodes() -> Result<()> {
         let mut db = Catalog::default();

@@ -13,7 +13,7 @@ import subprocess as sp
 import threading
 import time
 
-from desktop import NAV, SWITCH_FIRST, SYSTEM_PROXY, open_ui, xdo, wait_for
+from desktop import NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, open_ui, switch_off, wait_for, xdo
 from e2e import fixture, listening, process, timeout_handler
 
 
@@ -39,6 +39,8 @@ def run(args, lab, server):
     profile = root / "raykoi/profiles.v1"
     settings = profile.with_name("settings.json")
     journal = profile.with_name("system-proxy.json")
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"language": "zh", "theme": "light", "auto_check_updates": False}))
 
     def pref(schema, key, value=None):
         action = ["get"] if value is None else ["set"]
@@ -84,10 +86,31 @@ def run(args, lab, server):
         if args.output:
             sp.run(["import", "-window", win, str(args.output / (label + ".png"))], check=True)
 
-    def kill_client(child):
-        child.kill()
-        child.wait(timeout=5)
-        wait_for(lambda: not listening(lab.http_port) and restored(), "Proxy settings not restored")
+    def check_switches_off():
+        # Inspect the two switches without ever clicking TUN or requesting elevation.
+        from Xlib import display
+        click(*NAV["prefs"])
+        dpy = display.Display()
+        try:
+            window = dpy.create_resource_object("window", int(win))
+            wait_for(lambda: all(switch_off(window, *PREFS[k]) for k in ("proxy", "tun")),
+                     "Expected both system proxy and TUN to be off")
+        finally:
+            dpy.close()
+
+    def exit_client(child, *, crash=False):
+        if crash:
+            child.kill()
+            child.wait(timeout=5)
+        else:
+            # The real close button runs the same shutdown path as a tray quit.
+            xdo("mousemove", "--window", win, "837", "17")
+            time.sleep(0.2)
+            xdo("click", "1")
+            if child.wait(timeout=8) != 0:
+                raise RuntimeError("Title bar close failed")
+        wait_for(lambda: not listening(lab.http_port) and not listening(lab.socks_port)
+                 and restored(), "Proxy settings or local ports not restored on exit")
         lab.assert_stopped()
 
     pref("", "mode", "auto")
@@ -113,13 +136,14 @@ def run(args, lab, server):
         paste(link + "#本地联调\n" + link + "&alpn=http%2F1.1#备用线路")
         wait_for(profile.exists, "No saved nodes")
         assert len(read()["nodes"]) == 2 and profile.stat().st_mode & 0o077 == 0
+        assert set(read()) == {"next", "selected", "nodes", "feeds"}
         local_only()
         click(*NAV["feeds"])
         paste(feed)
         wait_for(lambda: len(read()["nodes"]) == 4, "Missing subscription nodes")
         click(565, 79)
         shot("feeds")
-        assert read()["auto_refresh"]
+        assert json.loads(settings.read_text())["auto_refresh"] is True
         before = profile.read_bytes()
         server.body = b"bad"
         click(*SWITCH_FIRST)
@@ -134,9 +158,10 @@ def run(args, lab, server):
             click(*SYSTEM_PROXY)
             local_only()
         print("PASS local forwarding survives a failed system proxy request")
+        preferences = settings.read_bytes()
         click(*SYSTEM_PROXY)
         wait_for(manual, "Did not apply system proxy")
-        assert "auto_proxy" not in json.loads(settings.read_text())
+        assert settings.read_bytes() == preferences
         lab.check()
         click(*NAV["nodes"])
         click(245, 210)
@@ -158,21 +183,51 @@ def run(args, lab, server):
         click(*SYSTEM_PROXY)
         wait_for(manual, "Could not re-enable system proxy")
         lab.check()
-        kill_client(gui)
-        print("PASS manual system proxy, hot switch and forced-exit restoration")
+        exit_client(gui)
+        print("PASS manual system proxy, hot switch and clean exit restoration")
 
-    # A legacy automatic-switching preference must not turn on system proxy.
-    settings.write_text(json.dumps(dict(json.loads(settings.read_text()), auto_proxy=True)))
+    # A clean exit hands the active mode to the next process only. Kill that
+    # process without toggling anything to catch a stale resume request.
+    with process(argv, env) as gui:
+        win = open_ui(gui)
+        wait_for(manual, "Relaunch did not resume the system proxy")
+        lab.check()
+        exit_client(gui, crash=True)
+
+    with process(argv, env) as gui:
+        win = open_ui(gui)
+        local_only()
+        check_switches_off()
+        click(*NAV["home"])
+        click(*SYSTEM_PROXY)
+        wait_for(manual, "Cold launch did not start in local mode after a crash")
+        exit_client(gui)
+        print("PASS clean relaunch restores system proxy, forced exit resets to local")
+
+    with process(argv, env) as gui:
+        win = open_ui(gui)
+        wait_for(manual, "Second clean relaunch did not resume the system proxy")
+        click(*SYSTEM_PROXY)
+        wait_for(restored, "Could not disable the resumed system proxy")
+        local_only()
+        exit_client(gui)
+
+    with process(argv, env) as gui:
+        win = open_ui(gui)
+        local_only()
+        check_switches_off()
+        exit_client(gui)
+        print("PASS disabling the resumed system proxy keeps the next launch local")
+
     with process(argv, dict(env, XDG_CURRENT_DESKTOP="XFCE")) as gui:
         win = open_ui(gui)
         local_only()
         click(*SYSTEM_PROXY)
         local_only()
-        kill_client(gui)
+        exit_client(gui, crash=True)
         print("PASS local proxy on an unsupported desktop")
 
     data = read()
-    data["auto_proxy"] = True
     data["feeds"][0]["updated"] = 1
     profile.write_text(json.dumps(data))
     server.body = (link + "#刷新后的节点").encode()
@@ -221,12 +276,14 @@ def run(args, lab, server):
         lab.assert_stopped()
         paste(link + "#重新导入")
         local_only()
-        kill_client(gui)
+        exit_client(gui, crash=True)
         print("PASS active node fallback, last node cleanup and local-only restart on import")
 
     # A first subscription on a clean profile selects a node without a row click.
     env["XDG_CONFIG_HOME"] = str(lab.directory / "feed-only")
     profile = Path(env["XDG_CONFIG_HOME"]) / "raykoi/profiles.v1"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.with_name("settings.json").write_text(json.dumps({"auto_check_updates": False}))
     with process(argv, env) as gui:
         win = open_ui(gui)
         click(*NAV["feeds"])
@@ -263,7 +320,7 @@ if __name__ == "__main__":
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(100)
+    signal.alarm(130)
     with fixture(args.xray) as lab, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Feed) as server:
         server.hits = 0
         thread = threading.Thread(target=server.serve_forever, daemon=True)

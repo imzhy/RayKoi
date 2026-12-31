@@ -56,8 +56,8 @@ def run(args, env, dpy):
                     image = Image.frombytes("RGB", size, raw.data, "raw", "BGRX")
                     client = image.crop((pos.x, pos.y, pos.x + geom.width, pos.y + geom.height))
                     colors = {rgb: count for count, rgb in client.getcolors(geom.width * geom.height)}
-                    # The middle of the custom title bar is a clear drag area.
-                    title = client.crop((130, 5, geom.width - 145, 44))
+                    # The drag area ends before GitHub and starts after the preview badge.
+                    title = client.crop((176, 5, geom.width - 184, 44))
                     clear = sum(title.convert("L").histogram()[230:250])
                     logo = has_logo(client)
                     white, row, leaked = [colors.get(c, 0) for c in

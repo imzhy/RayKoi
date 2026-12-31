@@ -13,6 +13,7 @@ impl ThemeChoice {
 impl Dashboard {
     pub(super) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let blocked = self.busy() || self.tun_enabled();
+        let channel = self.store.data.update_channel.effective();
         let rules = self.store.data.rules.clone();
         let result = self.store.reload_settings(|next| {
             ensure!(
@@ -28,6 +29,9 @@ impl Dashboard {
         });
         match result {
             Ok(()) => {
+                if channel != self.store.data.update_channel.effective() {
+                    self.extra.updates.channel_changed();
+                }
                 self.bind(window, cx);
                 self.notice(tr(
                     "配置已重新加载。",
@@ -162,6 +166,16 @@ impl Dashboard {
             window,
             cx,
         ));
+        if crate::update::preview_label().is_none() {
+            self.extra.update_channel = Some(self.preference_select(
+                &[UpdateChannel::Stable, UpdateChannel::Preview],
+                |db| db.update_channel,
+                |db, channel| db.update_channel = channel,
+                |v, _, _| v.extra.updates.channel_changed(),
+                window,
+                cx,
+            ));
+        }
         let db = &self.store.data;
         if let Some(t) = &self.tray {
             t.set_running(self.running());

@@ -430,8 +430,6 @@ mod tests {
         save(&path(1), &[fresh, old.clone()]).unwrap();
         save(&path(2), std::slice::from_ref(&old)).unwrap();
         fs::write(path(3), b"corrupt").unwrap();
-        let legacy = dir.path().join("traffic.v2.json");
-        save(&legacy, &[old]).unwrap();
         prune(
             dir.path(),
             Date::from_calendar_date(2026, time::Month::April, 15).unwrap(),
@@ -442,7 +440,6 @@ mod tests {
         assert_eq!(kept[0].date, "2026-03-18");
         assert!(!path(2).exists());
         assert_eq!(fs::read(path(3)).unwrap(), b"corrupt");
-        assert!(legacy.exists());
     }
 
     #[test]

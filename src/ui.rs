@@ -71,6 +71,7 @@ struct Extra {
     mica: bool,
     theme: Option<Entity<SelectState<Vec<ThemeChoice>>>>,
     language: Option<Entity<SelectState<Vec<LanguageChoice>>>>,
+    update_channel: Option<Entity<SelectState<Vec<UpdateChannel>>>>,
     fields: Vec<Entity<InputState>>,
     visible: Vec<usize>,
     query: String,
@@ -147,7 +148,7 @@ const INTERNAL: usize = 5;
 const SETTINGS_SEARCH: usize = 6;
 use crate::{
     Ports,
-    catalog::{self, Catalog, Id, ThemeChoice},
+    catalog::{self, Catalog, Id, ThemeChoice, UpdateChannel},
     node,
     service::{Command, Event, ProxyMode, Service},
     store::{self, Store},
@@ -249,7 +250,25 @@ struct Dashboard {
     last_restart: Option<Instant>,
 }
 
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        // Without a tray the last window may release the dashboard before
+        // the app quit callback. The worker can only be joined once.
+        self.shutdown();
+    }
+}
+
 impl Dashboard {
+    fn shutdown(&mut self) {
+        if let Some(mode) = self.service.shutdown()
+            && !thread::panicking()
+            && let Err(error) = self.store.save_proxy_mode(mode)
+        {
+            eprintln!("RayKoi: 无法保存退出前的代理模式 {error:#}");
+        }
+        self.tray.take();
+    }
+
     fn new(
         ports: Ports,
         store: Store,
@@ -260,8 +279,7 @@ impl Dashboard {
     ) -> Self {
         let focus = cx.focus_handle();
         cx.on_app_quit(|this, _| {
-            this.service.shutdown();
-            this.tray.take();
+            this.shutdown();
             async {}
         })
         .detach();
@@ -429,8 +447,19 @@ impl Dashboard {
         };
         view.reindex();
         view.reveal();
+        view
+    }
+
+    fn start_session(&mut self) {
+        let mode = self
+            .store
+            .take_proxy_mode(self.proxy_supported)
+            .unwrap_or_else(|error| {
+                eprintln!("RayKoi: 无法读取退出前的代理模式 {error:#}");
+                ProxyMode::Local
+            });
         if let Err(e) = watcher::recover() {
-            view.fail_with(
+            self.fail_with(
                 tr(
                     "无法恢复系统代理设置，请检查系统设置和权限。",
                     "Could not restore the system proxy. Check settings and permissions.",
@@ -440,9 +469,21 @@ impl Dashboard {
                 e,
             );
         } else {
-            view.start_selected();
+            // Resume only on application startup. Later retries and imports
+            // keep their existing local-only behavior.
+            self.apply_connection(mode);
         }
-        view
+        if let Ok(error) = std::env::var("RAYKOI_UPDATE_ERROR") {
+            self.fail_with(
+                tr(
+                    "升级未完成，请查看日志。",
+                    "Upgrade did not finish. See Logs.",
+                    "更新が完了しませんでした。ログをご確認ください。",
+                    "업그레이드가 완료되지 않았습니다. 로그를 확인하세요.",
+                ),
+                error,
+            );
+        }
     }
 
     fn running(&self) -> bool {
@@ -1115,9 +1156,13 @@ fn show(view: Entity<Dashboard>, cx: &mut App, initial: bool) {
                 cx.observe_window_activation(window, Dashboard::refresh_theme)
                     .detach();
             }
-            // Don't start a subscription request twice on a renderer retry.
-            if initial && !v.error {
-                v.refresh_due(cx);
+            // Wait until the first window exists. A renderer fallback can
+            // replace this process, and restoring the tray is not a restart.
+            if initial {
+                v.start_session();
+                if !v.error {
+                    v.refresh_due(cx);
+                }
             }
         });
         let watch = view.downgrade();

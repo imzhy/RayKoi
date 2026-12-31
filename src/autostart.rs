@@ -12,6 +12,11 @@ pub fn set(enabled: bool) -> Result<()> {
     platform::apply(Some(enabled)).map(|_| ())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_installed(exe: &std::path::Path) -> Result<()> {
+    platform::apply_for(exe, Some(false)).map(|_| ())
+}
+
 #[cfg(not(windows))]
 mod platform {
     use super::*;
@@ -64,10 +69,14 @@ mod platform {
     }
 
     pub(super) fn apply(want: Option<bool>) -> Result<bool> {
+        apply_for(&executable()?, want)
+    }
+
+    pub(super) fn apply_for(exe: &Path, want: Option<bool>) -> Result<bool> {
         let path = crate::store::directory()?
             .with_file_name("autostart")
             .join("raykoi.desktop");
-        update(&path, &desktop(&executable()?)?, want)
+        update(&path, &desktop(exe)?, want)
     }
 
     fn update(path: &Path, content: &str, want: Option<bool>) -> Result<bool> {
