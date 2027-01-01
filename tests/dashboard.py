@@ -181,6 +181,10 @@ def run(args, lab):
         win = open_ui(gui)
         wait_indicator(10, NAV["home"][1])
         shot("home")
+        click(512, 392)  # The empty home page opens the node library.
+        wait_indicator(10, NAV["nodes"][1])
+        select(*NAV["home"])
+        print("PASS select a node from the empty home page")
         click(699, 17)  # GitHub, immediately left of the three window controls.
         wait_for(lambda: opened.exists() and opened.read_text().strip() ==
                  "https://github.com/imzhy/RayKoi", "Title bar did not open the RayKoi repository")
@@ -477,15 +481,17 @@ def run(args, lab):
         for index, protocol in enumerate(("vless", "trojan"), start=1):
             add_action(win, "node")
             if protocol == "trojan":
-                click(263, 202)
-                click(272, 303)
-                click(240, 298)
+                click(263, 249)
+                click(272, 350)
+                click(240, 343)
+            else:
+                click(240, 312)
             paste(f"{protocol}.example")
             if protocol == "vless":
-                click(245, 327)
+                click(245, 375)
                 paste("00112233-4455-4677-8899-aabbccddeeff")
             else:
-                click(245, 360)
+                click(245, 406)
                 paste("test@pass")
             xdo("key", "Return")
             wait_for(lambda: len(read()["nodes"]) == len(nodes) + index,
@@ -494,6 +500,53 @@ def run(args, lab):
             assert added["link"].startswith(protocol + "://") and "batch" not in added
             assert read()["selected"] == nodes[-1]["id"]
         print("PASS manual VLESS and Trojan entry, protocol switching and input paste")
+
+        # Opening the form focuses the link textarea. Pasting changes the draft only.
+        before = len(read()["nodes"])
+        link = "trojan://demo@link.example:8443?type=ws&path=%2Fchat#Link"
+        add_action(win, "node")
+        paste(link + "\n")
+        shot("node-link")
+        assert len(read()["nodes"]) == before
+        click(660, 611)
+        wait_for(lambda: len(read()["nodes"]) == before + 1, "Link was not saved")
+        assert read()["nodes"][-1]["link"] == link
+
+        add_action(win, "node")
+        paste("trojan://demo@old.example:443#Old")
+        paste(link + "\n" + link)
+        click(660, 580)
+        assert len(read()["nodes"]) == before + 1, "Invalid paste submitted the previous node"
+        click(245, 187)
+        paste("ss://aes-128-gcm:demo@new.example:8388#New")
+        click(510, 312)
+        xdo("key", "ctrl+a")
+        paste("Edited")
+        xdo("key", "Return")
+        wait_for(lambda: len(read()["nodes"]) == before + 2, "Edited link was not saved")
+        assert read()["nodes"][-1]["link"] == "ss://aes-128-gcm%3Ademo@new.example:8388#Edited"
+        assert read()["selected"] == nodes[-1]["id"]
+        print("PASS node link autofill, invalid paste, protocol replacement and edits")
+
+        # The sing-box shortcut must initialize TUIC's UUID and password fields
+        # before the user interacts with the protocol selector.
+        xdo("mousemove", "--window", win, "807", "79")
+        time.sleep(0.4)
+        shot("add-menu")
+        click(752, 432)
+        shot("add-tuic")
+        click(240, 305)
+        paste("tuic.example")
+        click(240, 368)
+        paste("00112233-4455-4677-8899-aabbccddeeff")
+        click(240, 431)
+        paste("demo")
+        xdo("key", "Return")
+        wait_for(lambda: len(read()["nodes"]) == before + 3, "TUIC menu shortcut failed")
+        assert read()["nodes"][-1]["link"].startswith(
+            "tuic://00112233-4455-4677-8899-aabbccddeeff:demo@tuic.example:443?")
+        assert read()["selected"] == nodes[-1]["id"]
+        print("PASS grouped protocol shortcut and TUIC form submission")
         assert gui.poll() is None
 
 
@@ -511,6 +564,7 @@ if __name__ == "__main__":
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(120)
+    # Allow for the extra protocol and clipboard interactions on software rendering.
+    signal.alarm(150)
     with fixture(args.xray) as lab:
         run(args, lab)

@@ -48,7 +48,7 @@ bash scripts/build-linux.sh
 
 使用 `bash scripts/build-linux.sh --probe` 可构建独立的渲染探针。复测步骤见源码目录 [渲染探针说明](https://github.com/imzhy/RayKoi/tree/dev/probes/gpui-focal)，另见 [GPUI 上游问题 #192](https://github.com/zed-industries/gpui/issues/192)。
 
-在 Ubuntu 20.04 分发环境执行以下命令生成通用的 `dist/RayKoi-0.4.2-alpha-linux-x64.tar.gz`。归档可解压运行，也用于构建 DEB 和 AppImage。需要 `binutils`、`libvulkan1`、`mesa-vulkan-drivers` 及其依赖 `libllvm12`。脚本核对私有库的依赖顺序、版本、许可文件和校验值，保留原始 ELF 文件。打包脚本用 `readelf` 检查程序所需的 glibc 符号版本，拒绝要求高于 2.31 的程序。
+在 Ubuntu 20.04 分发环境执行以下命令生成通用的 `dist/RayKoi-0.4.3-alpha-linux-x64.tar.gz`。归档可解压运行，也用于构建 DEB 和 AppImage。需要 `binutils`、`libvulkan1`、`mesa-vulkan-drivers` 及其依赖 `libllvm12`。脚本核对私有库的依赖顺序、版本、许可文件和校验值，保留原始 ELF 文件。打包脚本用 `readelf` 检查程序所需的 glibc 符号版本，拒绝要求高于 2.31 的程序。
 
 ```bash
 python3 scripts/package.py linux target/linux/raykoi
@@ -89,27 +89,27 @@ python scripts/package.py windows target/x86_64-pc-windows-msvc/debug/raykoi.exe
 
 `scripts/fetch-xray.py` 校验官方内核归档的固定 SHA-256。已有原始 `Xray-linux-64.zip` 或 `Xray-windows-64.zip` 时可加 `--archive-dir <目录>`。`scripts/fetch-assets.py` 下载并核对两份分流数据及 AppImage 运行时，随后生成 sing-box 的中国大陆规则文件。已有两份经过校验的 .dat 文件时也可直接运行 `python3 scripts/singbox_geo.py`。`scripts/tun-fetch.py` 获取并校验 Windows Wintun 0.14.1 x64 和许可文件，获取阶段不安装驱动。
 
-安装包脚本在 Linux 中运行。输入文件位于 `dist/`。Linux 使用同一个 tar.gz，Windows 使用同一个 ZIP。临时目录须支持 Unix 权限和符号链接。以下文件名以 0.4.2-alpha 为例。
+安装包脚本在 Linux 中运行。输入文件位于 `dist/`。Linux 使用同一个 tar.gz，Windows 使用同一个 ZIP。临时目录须支持 Unix 权限和符号链接。以下文件名以 0.4.3-alpha 为例。
 
 | 产物 | 输入 | 环境与命令 |
 | --- | --- | --- |
 | 通用 Linux tar.gz | `target/linux/raykoi` | 在发布构建环境运行 `python3 scripts/package.py linux target/linux/raykoi` |
-| DEB | Linux tar.gz | 安装 dpkg、binutils，运行 `python3 scripts/installers.py 0.4.2-alpha --only linux` |
-| AppImage | Linux tar.gz | 安装 squashfs-tools、binutils，保留 `.runtime/assets/runtime-x86_64`，运行 `python3 scripts/installers.py 0.4.2-alpha --only appimage`，无需 dpkg |
-| Windows 安装程序 | Windows ZIP | 安装 NSIS，运行 `python3 scripts/installers.py 0.4.2-alpha --only windows` |
+| DEB | Linux tar.gz | 安装 dpkg、binutils，运行 `python3 scripts/installers.py 0.4.3-alpha --only linux` |
+| AppImage | Linux tar.gz | 安装 squashfs-tools、binutils，保留 `.runtime/assets/runtime-x86_64`，运行 `python3 scripts/installers.py 0.4.3-alpha --only appimage`，无需 dpkg |
+| Windows 安装程序 | Windows ZIP | 安装 NSIS，运行 `python3 scripts/installers.py 0.4.3-alpha --only windows` |
 
 `--only linux --appimage` 同时生成 DEB 与 AppImage。省略 `--only` 时需要两个平台的输入，默认生成 DEB 和 Windows 安装程序。脚本将本次输入归档和所生成安装包的 SHA-256 输出到标准输出。若打算同时发布全部格式，可用下面的命令生成并核对清单。
 
 ```bash
-python3 scripts/installers.py 0.4.2-alpha --appimage > dist/RayKoi-SHA256SUMS-0.4.2-alpha
-(cd dist && sha256sum --check RayKoi-SHA256SUMS-0.4.2-alpha)
+python3 scripts/installers.py 0.4.3-alpha --appimage > dist/RayKoi-SHA256SUMS-0.4.3-alpha
+(cd dist && sha256sum --check RayKoi-SHA256SUMS-0.4.3-alpha)
 ```
 
 ### 发布可供客户端升级的版本
 
 首次安装、在线升级和离线升级共用同一组发行包。`scripts/installers.py` 支持正式版 `X.Y.Z` 和带 `-alpha`、`-beta`、`-alpha.N`、`-beta.N` 后缀的版本。DEB 文件名保留原版本号，包内版本将 `-` 替换为 `~`，例如 `0.4.1~beta.2` 可升级到 `0.4.1`。
 
-1. 更新 `Cargo.toml` 的软件版本和 `Cargo.lock` 中的对应记录，按上文重新构建并检查产物。在 `imzhy/RayKoi` 创建 GitHub Release 草稿，标签使用完整版本号，可加 `v` 前缀，例如 `v0.4.2-alpha`。
+1. 更新 `Cargo.toml` 的软件版本和 `Cargo.lock` 中的对应记录，按上文重新构建并检查产物。在 `imzhy/RayKoi` 创建 GitHub Release 草稿，标签使用完整版本号，可加 `v` 前缀，例如 `v0.4.3-alpha`。
 2. 按原名上传各平台发行包及 `RayKoi-SHA256SUMS-<版本>`。清单中每行写入 64 位 SHA-256 十六进制值、两个空格和准确的文件名。应只列入本次发布的实际产物，上传前核对校验值。
 3. 发布 Alpha 或 Beta 版时勾选 **Set as a pre-release**，发布正式版时设为最新正式版。单独推送 Git 标签或保存草稿不会触发升级。
 
@@ -129,10 +129,10 @@ Windows 安装验收还需要一份安装内容的校验清单。可在构建机
   cd dist
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
-  mkdir -p RayKoi-verification-0.4.2-alpha
-  7z e -o"$tmp" RayKoi-0.4.2-alpha-windows-x64-setup.exe raykoi.exe xray.exe sing-box.exe wintun.dll geoip.dat geosite.dat geoip-cn.json geosite-cn.json
+  mkdir -p RayKoi-verification-0.4.3-alpha
+  7z e -o"$tmp" RayKoi-0.4.3-alpha-windows-x64-setup.exe raykoi.exe xray.exe sing-box.exe wintun.dll geoip.dat geosite.dat geoip-cn.json geosite-cn.json
   (cd "$tmp" && sha256sum raykoi.exe xray.exe sing-box.exe wintun.dll geoip.dat geosite.dat geoip-cn.json geosite-cn.json) \
-    > RayKoi-verification-0.4.2-alpha/Windows-SHA256SUMS
+    > RayKoi-verification-0.4.3-alpha/Windows-SHA256SUMS
 )
 ```
 
@@ -193,16 +193,16 @@ docker run --rm --network none --device /dev/net/tun --cap-add NET_ADMIN \
 在源码目录中以普通用户运行。快速检查需要 Bash、Python 3、GNU tar、gzip、binutils 和软件运行库。DEB 额外需要 dpkg-deb。脚本在临时目录解包，检查文件、运行库校验值和 ELF 版本要求，并运行 `raykoi --help` 及 `xray version`。
 
 ```bash
-bash tests/linux-package.sh --smoke dist/RayKoi-0.4.2-alpha-linux-x64.tar.gz
-bash tests/linux-package.sh --smoke dist/RayKoi-0.4.2-alpha-linux-x64.deb
+bash tests/linux-package.sh --smoke dist/RayKoi-0.4.3-alpha-linux-x64.tar.gz
+bash tests/linux-package.sh --smoke dist/RayKoi-0.4.3-alpha-linux-x64.deb
 ```
 
 去掉 `--smoke` 后在私有会话中运行桌面和本地转发测试。已通过包管理器安装时，`--installed` 会先核对 DEB 的文件，再测试安装目录中的程序。
 
 ```bash
-bash tests/linux-package.sh dist/RayKoi-0.4.2-alpha-linux-x64.tar.gz
-bash tests/linux-package.sh dist/RayKoi-0.4.2-alpha-linux-x64.deb
-bash tests/linux-package.sh --installed dist/RayKoi-0.4.2-alpha-linux-x64.deb
+bash tests/linux-package.sh dist/RayKoi-0.4.3-alpha-linux-x64.tar.gz
+bash tests/linux-package.sh dist/RayKoi-0.4.3-alpha-linux-x64.deb
+bash tests/linux-package.sh --installed dist/RayKoi-0.4.3-alpha-linux-x64.deb
 ```
 
 Wayland 测试在 Weston 中清除客户端的 `DISPLAY`，验证首页、底部提示、切换到流量页后的重绘和关闭按钮。`tests/composite.py` 开启 X11 Composite，在 24 位屏幕和可用的 32 位窗口格式下检查首帧、导入节点和窗口缩放。其余 X11 测试关闭 Composite 作为对照。测试还会在独立窗口核对实际加载的私有库、自动回退和手动软件渲染。
@@ -217,10 +217,10 @@ dbus-run-session -- xvfb-run -a /usr/bin/python3 tests/theme.py target/linux/ray
 
 ### Windows 发行包
 
-先在 Windows 11 上测试，再在 Windows 10 桌面独立复测。使用 64 位 PowerShell 5.1（.NET Framework 4.8）或 7。安装包验收脚本会比对从对应安装器提取的五个文件的 SHA-256，核实系统类型和版本，再测试自动选择、指定 WARP、模拟设备故障后的 WARP 首帧、托盘、回环转发和退出清理。加 `-RequireHardware` 可要求自动选择必须使用硬件。默认客户端路径为当前用户的安装目录，也可用 `-Client` 指定。以下第一条命令适用于已安装 0.4.2-alpha 的 Windows 10 测试机，后面三条适用于独立测试开发构建。
+先在 Windows 11 上测试，再在 Windows 10 桌面独立复测。使用 64 位 PowerShell 5.1（.NET Framework 4.8）或 7。安装包验收脚本会比对从对应安装器提取的五个文件的 SHA-256，核实系统类型和版本，再测试自动选择、指定 WARP、模拟设备故障后的 WARP 首帧、托盘、回环转发和退出清理。加 `-RequireHardware` 可要求自动选择必须使用硬件。默认客户端路径为当前用户的安装目录，也可用 `-Client` 指定。以下第一条命令适用于已安装 0.4.3-alpha 的 Windows 10 测试机，后面三条适用于独立测试开发构建。
 
 ```powershell
-./tests/windows-package.ps1 -ExpectedWindows 10 -Manifest ./dist/RayKoi-verification-0.4.2-alpha/Windows-SHA256SUMS
+./tests/windows-package.ps1 -ExpectedWindows 10 -Manifest ./dist/RayKoi-verification-0.4.3-alpha/Windows-SHA256SUMS
 
 ./tests/windows.ps1 -Client ./target/x86_64-pc-windows-msvc/debug/raykoi.exe
 ./tests/windows-e2e.ps1 -Client ./target/x86_64-pc-windows-msvc/debug/raykoi.exe

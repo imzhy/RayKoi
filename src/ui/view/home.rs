@@ -29,6 +29,22 @@ fn speed_readout(icon: IconName, tint: Tone, label: &'static str, value: u64) ->
 
 impl Dashboard {
     pub(super) fn home(&self, cx: &mut Context<Self>) -> Div {
+        let page = column().size_full().child(self.connection(cx));
+        if self.store.data.selected.is_none() {
+            let label = tr("选择节点", "Select a node", "ノードを選択", "노드 선택");
+            return page.child(
+                row().flex_1().justify_center().child(
+                    button(label, true)
+                        .h(px(36.))
+                        .px(px(16.))
+                        .id("select-node")
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Library, w, cx))),
+                ),
+            );
+        }
+
         let title = tr("实时速度", "Live speed", "リアルタイム速度", "실시간 속도");
         let upload = tr("上传速度", "Upload", "送信速度", "업로드 속도");
         let download = tr("下载速度", "Download", "受信速度", "다운로드 속도");
@@ -74,11 +90,11 @@ impl Dashboard {
             )
             .child(self.session_summary(cx));
 
-        column().size_full().child(self.connection(cx)).child(body)
+        page.child(body)
     }
 
     fn session_summary(&self, cx: &mut Context<Self>) -> Div {
-        let mut summary = row()
+        let summary = row()
             .h(px(86.))
             .flex_none()
             .border_t_1()
@@ -93,18 +109,6 @@ impl Dashboard {
             .child(text(label, 13., ACCENT))
             .child(glyph(IconName::ChevronRight, 14., ACCENT))
             .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Traffic, w, cx)));
-        if self.store.data.nodes.is_empty() && !self.can_run() {
-            summary = summary.child(
-                button(
-                    tr("添加节点", "Add nodes", "ノードを追加", "노드 추가"),
-                    true,
-                )
-                .id("add-nodes")
-                .on_click(cx.listener(|v, _, w, cx| v.screen(Screen::Library, w, cx))),
-            );
-            return summary.child(div().flex_1()).child(details);
-        }
-
         let total = |label: &'static str, value| {
             column()
                 .flex_1()

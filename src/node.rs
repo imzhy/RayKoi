@@ -23,13 +23,13 @@ pub struct Node {
     pub path: String,
     pub host: String,
     pub sni: String,
-    auth: Auth,
-    security: Security,
-    websocket: bool,
+    pub(crate) auth: Auth,
+    pub(crate) security: Security,
+    pub(crate) websocket: bool,
 }
 
 #[derive(Clone)]
-enum Auth {
+pub(crate) enum Auth {
     Vless { id: Uuid, flow: String },
     Vmess { id: Uuid, cipher: String },
     Trojan { password: String },
@@ -39,7 +39,7 @@ enum Auth {
 }
 
 #[derive(Clone)]
-enum Security {
+pub(crate) enum Security {
     None,
     Tls {
         fingerprint: String,

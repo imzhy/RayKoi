@@ -1,10 +1,10 @@
 # RayKoi
 
-**[0.4.2 Alpha](https://github.com/imzhy/RayKoi/releases/tag/v0.4.2-alpha)** 是预发布版。Alpha 和 Beta 用户会收到这两类预发布版及正式版的更新提示。正式版用户可在设置中选择是否接收预发布版更新。
+**[0.4.3 Alpha](https://github.com/imzhy/RayKoi/releases/tag/v0.4.3-alpha)** 是预发布版。Alpha 和 Beta 用户会收到这两类预发布版及正式版的更新提示。正式版用户可在设置中选择是否接收预发布版更新。
 
 RayKoi 是面向 Windows 和 Linux 的开源双内核桌面客户端，集成 [Xray-core](https://github.com/XTLS/Xray-core) 和 [sing-box](https://github.com/SagerNet/sing-box)，使用 Rust 和 GPUI Kit 开发。界面默认跟随系统，支持简体中文、英语、日语和韩语。可在设置页切换语言，或直接编辑 [settings.json](docs/usage.md#编辑配置文件)。
 
-- 手动配置或从文本文件、二维码图片、订阅导入 VLESS、VMess、Trojan、Shadowsocks、TUIC v5 和 Hysteria2 节点，支持分组测速和切换节点。
+- 支持 VLESS、VMess、Trojan、Shadowsocks、TUIC v5 和 Hysteria2 节点，可分组测速和切换节点。粘贴分享链接即可自动填充配置，也可手动填写或从文本文件、二维码图片和订阅导入。
 - 根据节点自动选择内核。两者都支持的协议优先使用 Xray，包括 Hysteria2。TUIC 使用 sing-box。
 - 提供本地 SOCKS5、HTTP 代理，可选系统代理和 TUN 模式。
 - 按域名、IP 或网段分流，可单独指定直连域名使用的 DNS。
@@ -28,22 +28,22 @@ Linux 发布包以 glibc 2.31 为基线，还需要系统提供桌面运行库�
 
 **Windows**　运行 `RayKoi-<版本>-windows-x64-setup.exe`，或把 ZIP 完整解压后打开 `raykoi.exe`。两种方式共用当前用户的配置。
 
-**Ubuntu**　以下命令以 0.4.2-alpha 为例，请按实际版本替换文件名。
+**Ubuntu**　以下命令以 0.4.3-alpha 为例，请按实际版本替换文件名。
 
 ```bash
-sudo apt install ./RayKoi-0.4.2-alpha-linux-x64.deb
+sudo apt install ./RayKoi-0.4.3-alpha-linux-x64.deb
 raykoi
 ```
 
 **其他 Linux 发行版**　将通用包完整解压到自己有写入权限的目录，以普通用户运行，无需安装 DEB。
 
 ```bash
-tar -xzf RayKoi-0.4.2-alpha-linux-x64.tar.gz
-cd RayKoi-0.4.2-alpha-linux-x64
+tar -xzf RayKoi-0.4.3-alpha-linux-x64.tar.gz
+cd RayKoi-0.4.3-alpha-linux-x64
 ./raykoi
 ```
 
-如提供 AppImage，先执行 `chmod +x RayKoi-0.4.2-alpha-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、sing-box、分流数据和运行库。
+如提供 AppImage，先执行 `chmod +x RayKoi-0.4.3-alpha-linux-x64.AppImage`，再运行该文件。遇到挂载问题可改用 tar.gz。请保留与主程序同目录的 Xray、sing-box、分流数据和运行库。
 
 Windows 卸载向导和 DEB 版的 **卸载 RayKoi** 操作默认勾选 **保留本地数据**。取消勾选并再次确认会清除当前用户的节点、订阅、流量和配置等，便携版也会受影响。详见[卸载与本地数据](docs/usage.md#卸载与本地数据)。
 
@@ -51,7 +51,7 @@ Windows 卸载向导和 DEB 版的 **卸载 RayKoi** 操作默认勾选 **保留
 
 ## 第一次连接
 
-1. 在 **节点** 页将鼠标移到右上角的 **+**。选择 **添加节点** 手动配置，选择 **导入** 打开文本文件或二维码图片，或选择 **订阅** 输入 HTTPS 订阅地址。RayKoi 不提供节点或订阅服务。
+1. 点击首页中央的 **选择节点** 进入 **节点** 页，将鼠标移到右上角的 **+**。选择 **添加节点** 粘贴分享链接，或直接点击内核分组下的协议名称手动配置。也可以选择 **导入** 打开文本文件或二维码图片，或选择 **订阅** 输入 HTTPS 订阅地址。RayKoi 不提供节点或订阅服务。
 2. 首次添加后，RayKoi 会选中第一个节点并自动启动本地代理。需要换节点时，点击目标节点旁的 **切换**。下次打开 RayKoi 时会自动使用上次选中的节点。
 3. 回到 **首页** 查看连接状态和上传、下载速度。如需让支持系统代理的应用使用 RayKoi，在首页打开 **系统代理**。关闭此开关后，本地代理仍会运行。也可以点击底栏地址复制，在应用中单独设置 SOCKS5 `127.0.0.1:10808` 或 HTTP `127.0.0.1:10809`。
 4. 点击首页底部的 **流量详情** 查看[流量统计](docs/usage.md#流量统计)和活动连接。点击日期行可查看当天各应用和目标站点的用量。

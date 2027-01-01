@@ -1,10 +1,14 @@
 use super::*;
+use crate::engine::Core;
 use crate::ui::form::{self, Field, Protocol};
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{
+    input::{Textarea, TextareaState},
+    scroll::Scrollbar,
+};
 
 #[derive(Clone, Copy)]
 enum Action {
-    Node,
+    Node(Protocol),
     Import,
     Subscribe,
 }
@@ -12,7 +16,7 @@ enum Action {
 impl Action {
     fn label(self) -> &'static str {
         match self {
-            Self::Node => tr("添加节点", "Add node", "ノードを追加", "노드 추가"),
+            Self::Node(_) => tr("添加节点", "Add node", "ノードを追加", "노드 추가"),
             Self::Import => tr("导入", "Import", "インポート", "가져오기"),
             Self::Subscribe => tr("订阅", "Subscribe", "購読", "구독"),
         }
@@ -20,7 +24,7 @@ impl Action {
 
     fn icon(self) -> IconName {
         match self {
-            Self::Node => IconName::Plus,
+            Self::Node(_) => IconName::Plus,
             Self::Import => IconName::FolderOpen,
             Self::Subscribe => IconName::Inbox,
         }
@@ -30,6 +34,7 @@ impl Action {
 impl Dashboard {
     pub(super) fn add_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.extra.add_menu;
+        let add_node = Action::Node(Protocol::default());
         // One continuous hover area keeps the dropdown open while crossing the gap.
         let mut anchor = column()
             .absolute()
@@ -51,7 +56,7 @@ impl Dashboard {
                     .px(px(0.))
                     .id("node-add")
                     .role(Role::Button)
-                    .aria_label(Action::Node.label())
+                    .aria_label(add_node.label())
                     .aria_expanded(open)
                     .child(glyph(IconName::Plus, 18., WHITE))
                     .on_click(cx.listener(|v, _, _, cx| {
@@ -69,7 +74,10 @@ impl Dashboard {
                 .border_color(rgb(EDGE))
                 .bg(rgb(SURFACE))
                 .shadow_lg();
-            for action in [Action::Node, Action::Import, Action::Subscribe] {
+            for (i, action) in [add_node, Action::Import, Action::Subscribe]
+                .into_iter()
+                .enumerate()
+            {
                 menu = menu.child(
                     quiet()
                         .w_full()
@@ -77,13 +85,39 @@ impl Dashboard {
                         .justify_start()
                         .px(px(10.))
                         .gap(px(10.))
-                        .id(("node-add-action", action as usize))
+                        .id(("node-add-action", i))
                         .role(Role::Button)
                         .aria_label(action.label())
                         .child(glyph(action.icon(), 15., ACCENT))
                         .child(text(action.label(), 13., INK))
                         .on_click(cx.listener(move |v, _, w, cx| v.add_action(action, w, cx))),
                 );
+            }
+            for core in [Core::Xray, Core::SingBox] {
+                menu = menu.child(
+                    row()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .child(bold(core.name(), 12., MUTED))
+                        .child(div().flex_1().h(px(1.)).bg(rgb(LINE))),
+                );
+                for protocol in Protocol::ALL.into_iter().filter(|p| p.core() == core) {
+                    menu = menu.child(
+                        quiet()
+                            .w_full()
+                            .h(px(30.))
+                            .justify_start()
+                            .px(px(20.))
+                            .id(("node-add-protocol", protocol as usize))
+                            .role(Role::Button)
+                            .aria_label(protocol.name())
+                            .child(text(protocol.name(), 13., INK))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.add_action(Action::Node(protocol), w, cx)
+                            })),
+                    );
+                }
             }
             anchor = anchor.child(menu);
         }
@@ -105,16 +139,31 @@ impl Dashboard {
                 window.focus(&input.read(cx).focus_handle(cx), cx);
                 Editor::Subscription(input)
             }
-            Action::Node => {
+            Action::Node(protocol) => {
+                let link = cx.new(|cx| {
+                    TextareaState::new(window, cx).rows(2).placeholder(tr(
+                        "复制链接自动识别",
+                        "Paste a link to auto-detect the protocol",
+                        "リンクを貼り付けて自動認識",
+                        "링크를 붙여넣으면 자동 인식",
+                    ))
+                });
+                cx.subscribe_in(&link, window, |v, input, event: &InputEvent, w, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = input.read(cx).value();
+                        v.fill_node(&value, false, w, cx);
+                    }
+                })
+                .detach();
+                window.focus(&link.read(cx).focus_handle(cx), cx);
                 let mut form = NodeForm {
-                    protocol: select_state(Protocol::ALL.to_vec(), window, cx),
+                    link,
+                    source: LinkSource::Manual,
+                    protocol: select_state(Protocol::ALL.to_vec(), &protocol, window, cx),
                     controls: HashMap::new(),
                     scroll: ScrollHandle::new(),
                 };
                 form.update_fields(window, cx);
-                if let Control::Input(input) = &form.controls[&Field::Address] {
-                    window.focus(&input.read(cx).focus_handle(cx), cx);
-                }
                 Editor::Node(form)
             }
         };
@@ -122,6 +171,48 @@ impl Dashboard {
             editor,
             error: String::new(),
         });
+        cx.notify();
+    }
+
+    fn fill_node(
+        &mut self,
+        value: &str,
+        pasted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(AddDialog {
+            editor: Editor::Node(form),
+            error,
+        }) = &mut self.extra.dialog
+        else {
+            return;
+        };
+        let value = value.trim();
+        error.clear();
+        form.source = if value.is_empty() {
+            LinkSource::Manual
+        } else {
+            match form::parse_link(value) {
+                Ok((protocol, values)) => {
+                    form.protocol
+                        .update(cx, |s, cx| s.set_selected_value(&protocol, window, cx));
+                    form.controls = values
+                        .into_iter()
+                        .map(|(field, value)| (field, Control::new(field, value, window, cx)))
+                        .collect();
+                    form.update_fields(window, cx);
+                    LinkSource::Parsed(value.to_owned())
+                }
+                Err(err) => {
+                    *error = err.to_string();
+                    LinkSource::Invalid
+                }
+            }
+        };
+        if pasted {
+            form.clear_link(window, cx);
+        }
         cx.notify();
     }
 
@@ -140,8 +231,15 @@ impl Dashboard {
                 let url = input.read(cx).value();
                 self.add_feed(url.trim(), cx)
             }
-            Editor::Node(form) => form::link(form.protocol(cx), |f| form.value(f, cx))
-                .and_then(|link| self.add_links(vec![link])),
+            Editor::Node(form) => {
+                // Preserve the same catalog identity as importing this link from a file.
+                let link = match &form.source {
+                    LinkSource::Parsed(link) => Ok(link.clone()),
+                    LinkSource::Manual => form::link(form.protocol(cx), |f| form.value(f, cx)),
+                    LinkSource::Invalid => return,
+                };
+                link.and_then(|link| self.add_links(vec![link]))
+            }
         };
         if let Err(error) = result {
             if let Some(dialog) = &mut self.extra.dialog {
@@ -172,14 +270,39 @@ enum Editor {
 }
 
 struct NodeForm {
+    link: Entity<TextareaState>,
+    source: LinkSource,
     protocol: Entity<SelectState<Vec<Protocol>>>,
     controls: HashMap<Field, Control>,
     scroll: ScrollHandle,
 }
 
+enum LinkSource {
+    Manual,
+    Parsed(String),
+    Invalid,
+}
+
 enum Control {
     Input(Entity<InputState>),
     Choice(Entity<SelectState<Vec<&'static str>>>),
+}
+
+impl Control {
+    fn new(field: Field, value: String, window: &mut Window, cx: &mut Context<Dashboard>) -> Self {
+        let choices = field.choices();
+        if choices.is_empty() {
+            Self::Input(input_state(
+                field.placeholder(),
+                value,
+                field.secret(),
+                window,
+                cx,
+            ))
+        } else {
+            Self::Choice(select_state(choices.to_vec(), &value, window, cx))
+        }
+    }
 }
 
 impl SelectItem for Protocol {
@@ -194,7 +317,7 @@ impl SelectItem for Protocol {
 
 fn input_state(
     placeholder: &'static str,
-    initial: &'static str,
+    initial: impl Into<SharedString>,
     masked: bool,
     window: &mut Window,
     cx: &mut Context<Dashboard>,
@@ -211,9 +334,13 @@ fn input_state(
         |v, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { .. } => v.submit_dialog(window, cx),
             InputEvent::Change => {
-                if let Some(dialog) = &mut v.extra.dialog
-                    && !dialog.error.is_empty()
-                {
+                if let Some(dialog) = &mut v.extra.dialog {
+                    if let Editor::Node(form) = &mut dialog.editor {
+                        form.edit(window, cx);
+                    }
+                    if dialog.error.is_empty() {
+                        return;
+                    }
                     dialog.error.clear();
                     cx.notify();
                 }
@@ -225,12 +352,20 @@ fn input_state(
     input
 }
 
-fn select_state<T: SelectItem<Value = T> + Copy + PartialEq + 'static>(
+fn select_state<T, V: ?Sized>(
     choices: Vec<T>,
+    selected: &V,
     window: &mut Window,
     cx: &mut Context<Dashboard>,
-) -> Entity<SelectState<Vec<T>>> {
-    let state = cx.new(|cx| SelectState::new(choices, Some(IndexPath::new(0)), window, cx));
+) -> Entity<SelectState<Vec<T>>>
+where
+    T: SelectItem<Value = T> + Copy + PartialEq + PartialEq<V> + 'static,
+{
+    let selected = choices
+        .iter()
+        .position(|item| item == selected)
+        .unwrap_or_default();
+    let state = cx.new(|cx| SelectState::new(choices, Some(IndexPath::new(selected)), window, cx));
     cx.subscribe_in(&state, window, |v, _, _: &SelectEvent<Vec<T>>, w, cx| {
         if let Some(AddDialog {
             editor: Editor::Node(form),
@@ -238,6 +373,7 @@ fn select_state<T: SelectItem<Value = T> + Copy + PartialEq + 'static>(
         }) = &mut v.extra.dialog
         {
             error.clear();
+            form.edit(w, cx);
             form.update_fields(w, cx);
             cx.notify();
         }
@@ -280,6 +416,18 @@ fn labeled(label: &'static str, required: bool, control: impl IntoElement) -> Di
 }
 
 impl NodeForm {
+    fn clear_link(&self, window: &mut Window, cx: &mut Context<Dashboard>) {
+        self.link
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Dashboard>) {
+        if !matches!(self.source, LinkSource::Manual) {
+            self.source = LinkSource::Manual;
+            self.clear_link(window, cx);
+        }
+    }
+
     fn protocol(&self, cx: &App) -> Protocol {
         self.protocol
             .read(cx)
@@ -308,22 +456,12 @@ impl NodeForm {
     fn update_fields(&mut self, window: &mut Window, cx: &mut Context<Dashboard>) {
         for field in self.fields(cx) {
             self.controls.entry(field).or_insert_with(|| {
-                if field.choices().is_empty() {
-                    Control::Input(input_state(
-                        field.placeholder(),
-                        field.default_value(),
-                        field.secret(),
-                        window,
-                        cx,
-                    ))
-                } else {
-                    Control::Choice(select_state(field.choices().to_vec(), window, cx))
-                }
+                Control::new(field, field.default_value().to_owned(), window, cx)
             });
         }
     }
 
-    fn field(&self, field: Field) -> Div {
+    fn field(&self, field: Field, protocol: Protocol) -> Div {
         let label = field.label();
         let id = ("node-field", field as usize);
         match &self.controls[&field] {
@@ -334,23 +472,51 @@ impl NodeForm {
                 } else {
                     control
                 };
-                labeled(label, field.required(), control)
+                labeled(label, field.required(protocol), control)
             }
-            Control::Choice(state) => labeled(label, field.required(), dropdown(id, label, state)),
+            Control::Choice(state) => {
+                labeled(label, field.required(protocol), dropdown(id, label, state))
+            }
         }
     }
 
-    fn render(&self, cx: &App) -> Div {
-        let protocol = tr("协议", "Protocol", "プロトコル", "프로토콜");
+    fn render(&self, cx: &Context<Dashboard>) -> Div {
+        const ROW_GAP: f32 = 10.;
+        const LINK_GAP: f32 = 20.;
+        const LINK_HEIGHT: f32 = 52.;
+        // Leave room inside the scroll clip for the last input's focus ring.
+        const FOCUS_PADDING: f32 = 4.;
+        let link = tr("节点链接", "Node link", "ノードリンク", "노드 링크");
+        let paste = cx.listener(|v, value: &str, w, cx| v.fill_node(value, true, w, cx));
+        let protocol_label = tr("协议", "Protocol", "プロトコル", "프로토콜");
+        let protocol = self.protocol(cx);
+        let field = |field| self.field(field, protocol);
         let field_row = || row().flex_none().w_full().gap(px(16.));
         let mut rows = vec![
+            field_row().mb(px(LINK_GAP - ROW_GAP)).child(labeled(
+                link,
+                false,
+                Textarea::new(&self.link)
+                    .aria_label(link)
+                    .accessibility_id("node-link")
+                    .h(px(LINK_HEIGHT))
+                    .text_size(px(13.))
+                    .on_paste(move |item, window, cx| {
+                        let Some(value) = item.text() else {
+                            return false;
+                        };
+                        // Keep credentials out of the visible text and undo history.
+                        paste(&value, window, cx);
+                        true
+                    }),
+            )),
             field_row()
                 .child(labeled(
-                    protocol,
+                    protocol_label,
                     false,
-                    dropdown("node-protocol", protocol, &self.protocol),
+                    dropdown("node-protocol", protocol_label, &self.protocol),
                 ))
-                .child(self.field(Field::Name)),
+                .child(field(Field::Name)),
         ];
         let wide = |field| {
             matches!(
@@ -367,16 +533,18 @@ impl NodeForm {
             .into_iter()
             .filter(|f| *f != Field::Name)
             .peekable();
-        while let Some(field) = fields.next() {
-            let mut line = field_row().child(self.field(field));
-            if !wide(field)
+        while let Some(first) = fields.next() {
+            let mut line = field_row().child(field(first));
+            if !wide(first)
                 && let Some(next) = fields.next_if(|f| !wide(*f))
             {
-                line = line.child(self.field(next));
+                line = line.child(field(next));
             }
             rows.push(line);
         }
-        let height = (rows.len() as f32 * 63. - 10.).min(435.);
+        // Each label and its gap take 21 px. Only the first row has a taller input.
+        let fields_height = (rows.len() - 1) as f32 * (53. + ROW_GAP) - ROW_GAP;
+        let height = (21. + LINK_HEIGHT + LINK_GAP + fields_height).min(470.) + FOCUS_PADDING;
         column()
             .relative()
             .w_full()
@@ -385,8 +553,9 @@ impl NodeForm {
             .child(
                 column()
                     .size_full()
-                    .gap(px(10.))
+                    .gap(px(ROW_GAP))
                     .px(px(20.))
+                    .pb(px(FOCUS_PADDING))
                     .id("node-fields")
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -415,7 +584,7 @@ impl AddDialog {
                     480.,
                 )
             }
-            Editor::Node(form) => (Action::Node, form.render(cx), 576.),
+            Editor::Node(form) => (Action::Node(form.protocol(cx)), form.render(cx), 576.),
         };
         let panel = column()
             .w(px(width))

@@ -1,6 +1,7 @@
 //! The dialog and link builder share the same list of active fields. Switching
 //! transports can leave drafts in hidden inputs, which must never be submitted.
 use crate::{
+    engine::Core,
     i18n::{Language, current, tr},
     node,
 };
@@ -38,6 +39,15 @@ impl Protocol {
             Self::Shadowsocks => "Shadowsocks",
             Self::Tuic => "TUIC v5",
             Self::Hysteria2 => "Hysteria2",
+        }
+    }
+
+    pub(super) fn core(self) -> Core {
+        match self {
+            Self::Tuic => Core::SingBox,
+            Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks | Self::Hysteria2 => {
+                Core::Xray
+            }
         }
     }
 }
@@ -133,6 +143,8 @@ impl Field {
                 "aes-128-gcm",
                 "chacha20-ietf-poly1305",
                 "xchacha20-ietf-poly1305",
+                "chacha20-poly1305",
+                "xchacha20-poly1305",
                 "2022-blake3-aes-128-gcm",
                 "2022-blake3-aes-256-gcm",
                 "2022-blake3-chacha20-poly1305",
@@ -175,15 +187,16 @@ impl Field {
         }
     }
 
-    pub(super) fn required(self) -> bool {
-        matches!(
-            self,
-            Address | Port | Uuid | Password | RealitySni | PublicKey | ObfsPassword
-        )
+    pub(super) fn required(self, protocol: Protocol) -> bool {
+        match self {
+            Password => protocol != Protocol::Hysteria2,
+            Address | Port | Uuid | RealitySni | PublicKey | ObfsPassword => true,
+            _ => false,
+        }
     }
 
     pub(super) fn secret(self) -> bool {
-        matches!(self, Uuid | Password | ObfsPassword)
+        matches!(self, Password | ObfsPassword)
     }
 
     fn invalid(self) -> anyhow::Error {
@@ -236,6 +249,109 @@ pub(super) fn fields(protocol: Protocol, get: impl Fn(Field) -> String) -> Vec<F
     fields
 }
 
+// Use the same validated, decoded values as file and subscription imports.
+// A fresh set of values also drops hidden fields from the previous link.
+pub(super) fn parse_link(link: &str) -> Result<(Protocol, HashMap<Field, String>)> {
+    use node::{Auth, Security};
+    let node = node::parse(link).map_err(|error| {
+        anyhow!(
+            "{}",
+            tr(
+                &error.to_string(),
+                "Paste one valid node link.",
+                "有効なノードリンクを1件貼り付けてください。",
+                "유효한 노드 링크 하나를 붙여넣으세요.",
+            )
+        )
+    })?;
+    let mut values = HashMap::from([
+        (Name, node.name),
+        (Address, node.address),
+        (Port, node.port.to_string()),
+    ]);
+    let protocol = match node.auth {
+        Auth::Vless { id, flow } => {
+            values.insert(Uuid, id.to_string());
+            if !flow.is_empty() {
+                values.insert(Flow, flow);
+            }
+            Protocol::Vless
+        }
+        Auth::Vmess { id, cipher } => {
+            values.insert(Uuid, id.to_string());
+            values.insert(Cipher, cipher);
+            if matches!(node.security, Security::None) {
+                values.insert(VmessSecurity, "none".into());
+            }
+            Protocol::Vmess
+        }
+        Auth::Trojan { password } => {
+            values.insert(Password, password);
+            Protocol::Trojan
+        }
+        Auth::Shadowsocks { method, password } => {
+            values.extend([(Method, method), (Password, password)]);
+            Protocol::Shadowsocks
+        }
+        Auth::Tuic(tuic) => {
+            values.extend([
+                (Uuid, tuic.id.to_string()),
+                (Password, tuic.password),
+                (Congestion, tuic.congestion),
+                (Relay, tuic.relay),
+                (DisableSni, tuic.disable_sni.to_string()),
+                (ZeroRtt, tuic.zero_rtt.to_string()),
+            ]);
+            Protocol::Tuic
+        }
+        Auth::Hysteria2(hy) => {
+            values.insert(Password, hy.auth);
+            if let Some(ports) = hy.hopping_ports {
+                values.insert(HoppingPorts, ports);
+            }
+            if let Some(password) = hy.obfs_password {
+                let kind = if hy.gecko { "gecko" } else { "salamander" };
+                values.extend([(Obfs, kind.into()), (ObfsPassword, password)]);
+            }
+            Protocol::Hysteria2
+        }
+    };
+    if node.websocket {
+        values.extend([
+            (Transport, "WebSocket".into()),
+            (Host, node.host),
+            (Path, node.path),
+        ]);
+    }
+    match node.security {
+        Security::None => {}
+        Security::Tls { fingerprint, alpn } => {
+            values.insert(Sni, node.sni);
+            if matches!(protocol, Protocol::Tuic | Protocol::Hysteria2) {
+                values.insert(QuicAlpn, alpn.join(","));
+            } else {
+                values.extend([(Alpn, alpn.join(",")), (Fingerprint, fingerprint)]);
+            }
+        }
+        Security::Reality {
+            fingerprint,
+            key,
+            sid,
+            spider,
+        } => {
+            values.extend([
+                (VlessSecurity, "REALITY".into()),
+                (RealitySni, node.sni),
+                (Fingerprint, fingerprint),
+                (PublicKey, key),
+                (ShortId, sid),
+                (SpiderX, spider),
+            ]);
+        }
+    }
+    Ok((protocol, values))
+}
+
 fn escape(raw: &str) -> String {
     // Share links preserve literal '+', unlike form-urlencoded query strings.
     const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -255,7 +371,7 @@ pub(super) fn link(protocol: Protocol, get: impl Fn(Field) -> String) -> Result<
             value = value.trim().to_owned();
         }
         ensure!(
-            (!field.required() || !value.is_empty())
+            (!field.required(protocol) || !value.is_empty())
                 && !value.contains(char::is_control)
                 && (field.choices().is_empty() || field.choices().contains(&value.as_str())),
             field.invalid()
@@ -343,7 +459,12 @@ pub(super) fn link(protocol: Protocol, get: impl Fn(Field) -> String) -> Result<
                     query.push(format!("{key}={}", escape(value(field))));
                 }
             }
-            format!("{scheme}://{user}@{host}:{port}?{}", query.join("&"))
+            let auth = if user.is_empty() {
+                String::new()
+            } else {
+                format!("{user}@")
+            };
+            format!("{scheme}://{auth}{host}:{port}?{}", query.join("&"))
         }
     };
     // Keep the name out of the catalog identity, including for VMess.
@@ -391,6 +512,13 @@ mod tests {
     }
 
     #[test]
+    fn only_password_fields_are_masked() {
+        assert!(!Uuid.secret());
+        assert!(Password.secret());
+        assert!(ObfsPassword.secret());
+    }
+
+    #[test]
     fn all_protocols_preserve_ipv6_names_and_credentials() -> Result<()> {
         assert_eq!(Protocol::default(), Vless);
         for protocol in Protocol::ALL {
@@ -399,6 +527,7 @@ mod tests {
             assert_eq!(node.address, "2001:db8::1");
             assert_eq!(node.port, 443);
             assert!(node.label().starts_with(protocol.name()));
+            assert_eq!(protocol.core(), Core::for_node(&node));
             let out = node.outbound();
             match protocol {
                 Vless | Vmess => assert_eq!(out["settings"]["id"], ID),
@@ -488,5 +617,87 @@ mod tests {
         }
         assert!(submit(Trojan, &[(Password, "")]).is_err());
         assert!(submit(Shadowsocks, &[(Method, "2022-blake3-aes-128-gcm")]).is_err());
+    }
+
+    #[test]
+    fn pasted_links_round_trip_through_visible_fields() -> Result<()> {
+        let vmess = STANDARD.encode(
+            serde_json::json!({
+                "v": "2", "ps": "节点 A", "add": "::1", "port": 8443, "id": ID,
+                "net": "ws", "host": "ws.example", "path": "/a+b", "scy": "aes-128-gcm"
+            })
+            .to_string(),
+        );
+        let ss = STANDARD.encode(format!("aes-128-gcm:{PASSWORD}"));
+        for (expected, raw) in [
+            (
+                Vless,
+                format!(
+                    "vless://{ID}@[2001:db8::1]:8443?security=reality&pbk={}&sni=edge.example\
+                 &sid=aB12&spx=%2Fa+b&fp=firefox&flow=xtls-rprx-vision",
+                    "A".repeat(43)
+                ),
+            ),
+            (
+                Vless,
+                format!(
+                    "vless://{ID}@example.org:443?security=tls&type=ws&host=ws.example%3A443\
+                 &path=%2Fa+b%3Fx%3D1&sni=tls.example&alpn=h2,http%2F1.1&fp=chrome#A%20B"
+                ),
+            ),
+            (Vmess, format!("vmess://{vmess}")),
+            (
+                Trojan,
+                "  trojan://p%40ss+%3A@example.org:443?type=ws&path=/api#Test\r\n".into(),
+            ),
+            (
+                Shadowsocks,
+                format!("ss://{ss}@[::1]:8080/#%E6%B5%8B%E8%AF%95"),
+            ),
+            (
+                Shadowsocks,
+                "ss://chacha20-poly1305:demo@example.org:443".into(),
+            ),
+            (
+                Tuic,
+                format!(
+                    "tuic://{ID}:demo@example.org:443?congestion_control=bbr&udp_relay_mode=quic\
+                 &disable_sni=1&reduce_rtt=1&alpn=h3,h3-29"
+                ),
+            ),
+            (
+                Hysteria2,
+                "hy2://demo@[::1]:443,4000-5050?obfs=gecko&obfs-password=p%26q".into(),
+            ),
+            (Hysteria2, "hysteria2://example.org".into()),
+        ] {
+            let (protocol, values) = parse_link(&raw)?;
+            assert_eq!(protocol, expected);
+            let get = |field: Field| {
+                values
+                    .get(&field)
+                    .cloned()
+                    .unwrap_or_else(|| field.default_value().to_owned())
+            };
+            let visible = fields(protocol, get);
+            assert!(values.keys().all(|field| visible.contains(field)));
+            let original = node::parse(&raw)?;
+            let saved = node::parse(&link(protocol, get)?)?;
+            assert_eq!(saved.name, original.name);
+            assert_eq!(saved.outbound(), original.outbound());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pasted_links_reject_invalid_or_multiple_nodes_without_echoing_secrets() {
+        for raw in [
+            "https://example.org/secret",
+            "trojan://secret@example.org:443?allowInsecure=1",
+            "trojan://secret@example.org:443#one\r\nhy2://other@example.org:443",
+        ] {
+            let error = parse_link(raw).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"));
+        }
     }
 }
