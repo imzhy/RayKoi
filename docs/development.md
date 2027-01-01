@@ -109,9 +109,14 @@ python3 scripts/installers.py 0.4.3-alpha --appimage > dist/RayKoi-SHA256SUMS-0.
 
 首次安装、在线升级和离线升级共用同一组发行包。`scripts/installers.py` 支持正式版 `X.Y.Z` 和带 `-alpha`、`-beta`、`-alpha.N`、`-beta.N` 后缀的版本。DEB 文件名保留原版本号，包内版本将 `-` 替换为 `~`，例如 `0.4.1~beta.2` 可升级到 `0.4.1`。
 
-1. 更新 `Cargo.toml` 的软件版本和 `Cargo.lock` 中的对应记录，按上文重新构建并检查产物。在 `imzhy/RayKoi` 创建 GitHub Release 草稿，标签使用完整版本号，可加 `v` 前缀，例如 `v0.4.3-alpha`。
-2. 按原名上传各平台发行包及 `RayKoi-SHA256SUMS-<版本>`。清单中每行写入 64 位 SHA-256 十六进制值、两个空格和准确的文件名。应只列入本次发布的实际产物，上传前核对校验值。
-3. 发布 Alpha 或 Beta 版时勾选 **Set as a pre-release**，发布正式版时设为最新正式版。单独推送 Git 标签或保存草稿不会触发升级。
+推送版本标签会触发 [Release 工作流](../.github/workflows/release.yml)。在 [Actions → Release](https://github.com/imzhy/RayKoi/actions/workflows/release.yml) 选择 **Run workflow** 可先试跑，手动运行只打包和校验，不创建或修改 Release。
+
+1. 同步修改 `Cargo.toml` 和 `Cargo.lock` 中的 RayKoi 版本，更新文档后提交。标签可以有 `v` 前缀，其余部分必须与项目版本完全一致。例如 `v0.4.4-alpha`、`v0.4.4-beta.1` 和 `v0.4.4`。
+2. 在包含工作流的待发布提交上创建并推送新标签。以 `0.4.4-alpha` 为例，执行 `git tag -a v0.4.4-alpha -m "RayKoi 0.4.4 Alpha"` 和 `git push origin v0.4.4-alpha`。普通分支推送不会启动发布。
+3. 工作流并行构建 Windows MSVC 和 Ubuntu 20.04 x64 版本，运行启动测试，生成五个发行包和一份 SHA-256 清单。构建阶段只有读取权限，发布任务使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需配置个人令牌。
+4. 工作流先创建草稿并上传六个文件，核对 GitHub 的文件名、大小、摘要及标签指向后再公开。Alpha 和 Beta 标记为预发布，正式版标记为最新版本。失败时先检查工作流日志，若留下未公开的同名草稿，确认并删除该草稿后重新运行。修复代码时请使用新版本号和新标签。
+
+CI 的版本检查和发布脚本使用 Python 3.11 以上版本。本地可运行 `python3 scripts/release.py check` 验证 `dist/` 下当前版本的文件。若上游清理了锁定的分流数据或替换了 AppImage 运行时，下载脚本会从 RayKoi 0.4.3 Alpha 的公开发行包恢复对应文件并核对原有 SHA-256。
 
 正式版渠道只查询[最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。测试版渠道分页查询 `/releases`，按 SemVer 优先级从正式版、Alpha 和 Beta 中选出最高版本。仅当其高于当前版本时才提示更新，单独变更构建元数据不会触发升级。Alpha 和 Beta 构建始终使用测试版渠道。
 
