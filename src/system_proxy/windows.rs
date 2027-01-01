@@ -14,6 +14,72 @@ pub(super) struct Lan {
 
 pub(super) struct Desktop;
 
+pub(super) fn https_proxy() -> Option<String> {
+    manual_proxy(&Desktop.read().ok()?)
+}
+
+fn manual_proxy(lan: &Lan) -> Option<String> {
+    if lan.flags & PROXY_TYPE_PROXY == 0 {
+        return None;
+    }
+    let servers = String::from_utf16(&lan.server).ok()?;
+    servers
+        .split(';')
+        .filter_map(|entry| {
+            // Keys name destinations. HTTPS uses HTTP CONNECT unless the
+            // proxy itself has an explicit scheme.
+            let (priority, scheme, server) = match entry.split_once('=') {
+                Some((k, v)) if k.trim().eq_ignore_ascii_case("https") => (0, "http", v),
+                None => (1, "http", entry),
+                Some((k, v)) if k.trim().eq_ignore_ascii_case("socks") => (2, "socks5h", v),
+                _ => return None,
+            };
+            let server = server.trim();
+            let endpoint = if server.contains("://") {
+                server.to_owned()
+            } else {
+                format!("{scheme}://{server}")
+            };
+            let url = url::Url::parse(&endpoint).ok()?;
+            (url.has_host() && url.port() != Some(0)).then_some((priority, endpoint))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, endpoint)| endpoint)
+}
+
+#[cfg(test)]
+#[test]
+fn manual_https_proxy_respects_wininet_destinations_and_mode() {
+    let parse = |server: &str| {
+        manual_proxy(&Lan {
+            flags: PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT,
+            server: server.encode_utf16().collect(),
+        })
+    };
+    assert_eq!(
+        parse("127.0.0.1:8080").as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        parse("http=other:80; socks=host:1080; HTTPS = [::1]:8080").as_deref(),
+        Some("http://[::1]:8080")
+    );
+    assert_eq!(
+        parse("https=https://proxy:443").as_deref(),
+        Some("https://proxy:443")
+    );
+    assert_eq!(
+        parse("socks=host:1080;").as_deref(),
+        Some("socks5h://host:1080")
+    );
+    for invalid in ["", "http=other:80", "https=", "https=proxy:99999"] {
+        assert!(parse(invalid).is_none());
+    }
+    let mut disabled = Desktop::local(10809, 10808);
+    disabled.flags = PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT;
+    assert!(manual_proxy(&disabled).is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn restore_plan_preserves_other_proxy_owners_and_manual_mode_edits() {

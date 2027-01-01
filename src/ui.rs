@@ -317,6 +317,8 @@ impl Dashboard {
                                         "로컬 포트가 준비되었습니다. 하단 주소를 클릭하면 복사됩니다.",
                                     )
                                 });
+                                // A startup refresh may have been deferred until the node was ready.
+                                view.refresh_due(cx);
                             }
                             Event::SystemProxyFailed { pid, error } => {
                                 view.state = State::Running { pid, mode: ProxyMode::Local };
@@ -493,6 +495,10 @@ impl Dashboard {
             State::Running { .. } | State::UpdatingSystemProxy(_)
         )
     }
+    fn request_node(&self) -> Option<Ports> {
+        (self.running() && self.active.is_some() && self.store.data.rules.mode != Mode::Direct)
+            .then_some(self.ports)
+    }
     fn busy(&self) -> bool {
         matches!(
             self.state,
@@ -580,7 +586,10 @@ impl Dashboard {
             self.extra.data = monitor::Snapshot::load(self.extra.data.node);
             cx.notify();
         }
-        if self.fetching || !self.store.data.auto_refresh {
+        if self.fetching
+            || !self.store.data.auto_refresh
+            || matches!(self.state, State::Starting { .. })
+        {
             return;
         }
         let now = catalog::now();
@@ -613,6 +622,7 @@ impl Dashboard {
             "구독을 다운로드하고 확인하는 중…",
         ));
         cx.notify();
+        let node = self.request_node();
         let task = thread::Builder::new()
             .name("subscription".into())
             .spawn(move || {
@@ -620,7 +630,7 @@ impl Dashboard {
                     if tx.is_closed() {
                         return;
                     }
-                    let result = subscription::fetch(&url);
+                    let result = subscription::fetch(&url, node);
                     if tx.send_blocking((url, result)).is_err() {
                         return;
                     }

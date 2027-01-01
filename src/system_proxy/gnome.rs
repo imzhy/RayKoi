@@ -26,6 +26,32 @@ type Values = [Option<String>; 10];
 
 pub(super) struct Desktop;
 
+pub(super) fn https_proxy() -> Option<String> {
+    let proxy = Settings::new(c"org.gnome.system.proxy", &[c"mode"]).ok()?;
+    if proxy.string(c"mode")? != "manual" {
+        return None;
+    }
+    // The HTTPS entry denotes the destination protocol. GNOME's HTTP
+    // proxy handles HTTPS destinations via CONNECT.
+    endpoint(c"org.gnome.system.proxy.https", "http")
+        .or_else(|| endpoint(c"org.gnome.system.proxy.http", "http"))
+        .or_else(|| endpoint(c"org.gnome.system.proxy.socks", "socks5h"))
+}
+
+fn endpoint(schema: &CStr, scheme: &str) -> Option<String> {
+    let settings = Settings::new(schema, &[c"host", c"port"]).ok()?;
+    let host = settings.string(c"host")?;
+    let host = host
+        .parse::<std::net::Ipv6Addr>()
+        .map(url::Host::Ipv6)
+        .or_else(|_| url::Host::parse(&host))
+        .ok()?;
+    // SAFETY: the checked port key is an integer in all three schemas.
+    let port = unsafe { g_settings_get_int(settings.0, c"port".as_ptr()) };
+    let port = std::num::NonZeroU16::new(port.try_into().ok()?)?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
 impl Backend for Desktop {
     type Settings = Values;
 
@@ -114,6 +140,8 @@ unsafe extern "C" {
     fn g_settings_new_full(schema: Handle, backend: Handle, path: Text) -> Handle;
     fn g_settings_get_user_value(settings: Handle, key: Text) -> Handle;
     fn g_settings_get_value(settings: Handle, key: Text) -> Handle;
+    fn g_settings_get_string(settings: Handle, key: Text) -> *mut c_char;
+    fn g_settings_get_int(settings: Handle, key: Text) -> i32;
     fn g_settings_set_value(settings: Handle, key: Text, value: Handle) -> i32;
     fn g_settings_is_writable(settings: Handle, key: Text) -> i32;
     fn g_settings_reset(settings: Handle, key: Text);
@@ -188,6 +216,22 @@ impl Settings {
         }
     }
 
+    // Discovery needs effective values, including defaults and system policy.
+    // The restoration journal below deliberately reads only user overrides.
+    fn string(&self, key: &CStr) -> Option<String> {
+        // SAFETY: mode and host are checked string keys. Copy the returned
+        // string before releasing it with GLib's allocator.
+        unsafe {
+            let text = g_settings_get_string(self.0, key.as_ptr());
+            if text.is_null() {
+                return None;
+            }
+            let copy = CStr::from_ptr(text).to_str().ok().map(str::to_owned);
+            g_free(text.cast());
+            copy
+        }
+    }
+
     fn read(&self, key: &CStr) -> Option<String> {
         // SAFETY: keys are checked by new(). The returned variant and printed
         // string are owned here and released after copying the UTF-8 text.
@@ -243,4 +287,29 @@ impl Drop for Settings {
         // SAFETY: this is the sole owned reference from g_settings_new_full.
         unsafe { g_object_unref(self.0) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn discover_only_active_manual_endpoints() -> Result<()> {
+    if !std::path::Path::new("/usr/share/glib-2.0/schemas/org.gnome.system.proxy.gschema.xml")
+        .is_file()
+    {
+        return Ok(());
+    }
+    let mut values = Desktop::local(8090, 1080);
+    values[3] = Some("'::1'".into());
+    Desktop.write(&Desktop.read()?, &values)?;
+    assert_eq!(https_proxy().as_deref(), Some("http://[::1]:8090"));
+    values[3] = Some("''".into());
+    Desktop.write(&Desktop.read()?, &values)?;
+    assert_eq!(https_proxy().as_deref(), Some("http://127.0.0.1:8090"));
+    values[0] = Some("''".into());
+    Desktop.write(&Desktop.read()?, &values)?;
+    assert_eq!(https_proxy().as_deref(), Some("socks5h://127.0.0.1:1080"));
+    values[9] = Some("'auto'".into());
+    Desktop.write(&Desktop.read()?, &values)?;
+    assert_eq!(https_proxy(), None);
+    assert_eq!(Desktop.read()?, values);
+    Ok(())
 }

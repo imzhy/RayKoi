@@ -1,14 +1,17 @@
 //! Only release metadata is fetched automatically. Package URLs are built
 //! from the fixed repository, a parsed version tag and a known artifact name.
 mod handoff;
-mod offline;
 mod portable;
 mod release;
 pub(crate) use handoff::apply_update;
-pub(crate) use offline::import_offline;
 pub(crate) use release::Release;
 
-use crate::{catalog::UpdateChannel, http_client, store};
+use crate::{
+    Ports,
+    catalog::UpdateChannel,
+    http_client::{self, Route},
+    store,
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Response, StatusCode, redirect};
 use sha2::{Digest, Sha256};
@@ -122,16 +125,9 @@ fn asset_host(url: &url::Url) -> bool {
         )
 }
 
-fn client(port: Option<u16>, assets: bool) -> Result<Client> {
-    let proxy = port
-        .map(|p| reqwest::Proxy::all(format!("http://127.0.0.1:{p}")))
-        .transpose()
-        .map_err(http_client::request_error)?;
-    http_client::client(10, if assets { 600 } else { 20 }, |b| {
+fn client(route: Route, assets: bool) -> Result<Client> {
+    route.client(10, if assets { 600 } else { 20 }, |b| {
         let mut b = b.https_only(true).user_agent(USER_AGENT);
-        if let Some(proxy) = &proxy {
-            b = b.proxy(proxy.clone());
-        }
         if assets {
             b = b
                 .no_gzip()
@@ -149,11 +145,12 @@ fn client(port: Option<u16>, assets: bool) -> Result<Client> {
 }
 
 fn require_ok(response: &Response, limit: u64) -> Result<()> {
-    ensure!(
-        response.status() == StatusCode::OK,
-        "GitHub HTTP {}",
-        response.status().as_u16()
-    );
+    if response.status() != StatusCode::OK {
+        return Err(http_client::network_error(format!(
+            "GitHub HTTP {}",
+            response.status().as_u16()
+        )));
+    }
     ensure!(
         response.content_length().unwrap_or(0) <= limit,
         "GitHub 响应过大"
@@ -177,10 +174,10 @@ pub enum Check {
     New(Release),
 }
 
-pub fn check(port: Option<u16>, preference: UpdateChannel) -> Result<Check> {
-    http_client::run(async {
+pub fn check(node: Option<Ports>, preference: UpdateChannel) -> Result<Check> {
+    http_client::run(http_client::with_fallback(node, async |route| {
         let channel = preference.effective();
-        let client = client(port, false)?;
+        let client = client(route, false)?;
         let suffix = suffix();
         let current = env!("CARGO_PKG_VERSION");
         let mut newest: Option<Release> = None;
@@ -218,7 +215,7 @@ pub fn check(port: Option<u16>, preference: UpdateChannel) -> Result<Check> {
             }
         }
         Ok(newest.map_or(Check::Current, Check::New))
-    })
+    }))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -244,35 +241,43 @@ async fn save(
         ensure!(received <= size, "安装包过大");
         hash.update(&chunk);
         file.write_all(&chunk)?;
-        let next = (received * 100 / size) as u8;
+        let next = (received * 100 / size).min(99) as u8;
         if next != percent {
             percent = next;
             progress(percent);
         }
     }
-    ensure!(received == size, "安装包不完整");
+    if received != size {
+        return Err(http_client::network_error("安装包不完整"));
+    }
     let digest: [u8; 32] = hash.finalize().into();
     ensure!(digest == expected, "安装包 SHA-256 校验失败");
     file.as_file().sync_all()?;
     file.persist(&path).context("无法保存安装包")?;
+    progress(100);
     Ok(Verified { path, digest })
 }
 
 pub fn download(
     release: &Release,
-    port: Option<u16>,
-    progress: impl FnMut(u8),
+    node: Option<Ports>,
+    mut progress: impl FnMut(u8),
     cancel: oneshot::Receiver<()>,
 ) -> Result<Option<Verified>> {
-    let fetch = async {
+    let mut verified_digest = None;
+    let fetch = http_client::with_fallback(node, async |route| {
         let package = release.package.as_ref().context("缺少适用的安装包")?;
-        let client = client(port, true)?;
+        let client = client(route, true)?;
         let get = |name: &str| {
             client
                 .get(format!("{RELEASES}/download/{}/{name}", release.tag))
                 .send()
         };
-        let digest = if let Some(manifest) = &package.manifest {
+        let digest = if let Some(hash) = verified_digest {
+            // Restart with a fresh temporary file, keeping the original checksum.
+            progress(0);
+            hash
+        } else if let Some(manifest) = &package.manifest {
             let response = get(manifest).await.map_err(http_client::request_error)?;
             let bytes = read_small(response, release::MANIFEST_LIMIT).await?;
             let hash = release::checksum(&bytes, &package.name)?;
@@ -284,6 +289,7 @@ pub fn download(
         } else {
             package.digest.context("安装包缺少 SHA-256")?
         };
+        verified_digest = Some(digest);
         let dir = store::directory()?.join("updates");
         fs::create_dir_all(&dir)?;
         let response = get(&package.name)
@@ -294,10 +300,10 @@ pub fn download(
             dir.join(&package.name),
             package.size,
             digest,
-            progress,
+            &mut progress,
         )
         .await
-    };
+    });
     http_client::run(async {
         tokio::select! {
             biased;
@@ -617,6 +623,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_transfer_restarts_without_exposing_partial_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("release.zip");
+        fs::write(&path, b"previous")?;
+        let mut attempts = 0;
+        let mut progress = Vec::new();
+        let node = Ports {
+            http: 10809,
+            socks: 10808,
+        };
+        http_client::run(http_client::try_routes(
+            Some(node),
+            || None,
+            async |route| {
+                attempts += 1;
+                assert_eq!(fs::read(&path)?, b"previous");
+                assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+                let wire: &[u8] = match route {
+                    Route::Node(_) => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab",
+                    Route::Direct => PACKAGE,
+                    _ => unreachable!(),
+                };
+                save(
+                    response(wire).await?,
+                    path.clone(),
+                    3,
+                    Sha256::digest(b"abc").into(),
+                    |percent| progress.push(percent),
+                )
+                .await
+            },
+        ))?;
+        assert_eq!(attempts, 2);
+        assert_eq!(progress.iter().filter(|&&n| n == 100).count(), 1);
+        assert_eq!(fs::read(path)?, b"abc");
+        Ok(())
+    }
+
+    #[test]
     fn rejects_bad_downloads_without_replacing_a_previous_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("release.zip");
@@ -639,9 +684,15 @@ mod tests {
                 ),
             ] {
                 assert!(
-                    save(response(wire).await?, path.clone(), size, digest, |_| {})
-                        .await
-                        .is_err()
+                    save(
+                        response(wire).await?,
+                        path.clone(),
+                        size,
+                        digest,
+                        |n| assert!(n < 100)
+                    )
+                    .await
+                    .is_err()
                 );
                 assert_eq!(fs::read(&path)?, b"previous");
                 assert_eq!(fs::read_dir(dir.path())?.count(), 1);

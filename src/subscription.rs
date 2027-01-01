@@ -1,21 +1,16 @@
 //! Bounded, one-shot downloads. The caller replaces a subscription only on success.
-use crate::{http_client, node};
+use crate::{
+    Ports,
+    http_client::{self, Route, loopback},
+    node,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose};
 use std::{collections::HashSet, net::Ipv4Addr};
-use url::{Host, Url};
+use url::Url;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINKS: usize = 4096;
-
-fn loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(name)) => name == "localhost",
-        None => false,
-    }
-}
 
 fn checked_url(input: &str) -> Result<Url> {
     ensure!(
@@ -45,39 +40,47 @@ pub fn validate(url: &str) -> Result<()> {
     checked_url(url).map(|_| ())
 }
 
-pub fn fetch(url: &str) -> Result<Vec<String>> {
+pub fn fetch(url: &str, node: Option<Ports>) -> Result<Vec<String>> {
     let url = checked_url(url)?;
-    let body = http_client::run(download(url))?;
+    let body = if loopback(&url) {
+        // Never disclose local subscription tokens to either proxy.
+        http_client::run(download(&url, Route::Direct))?
+    } else {
+        http_client::run(http_client::with_fallback(node, async |route| {
+            download(&url, route).await
+        }))?
+    };
     parse_body(&body)
 }
 
-async fn download(url: Url) -> Result<Vec<u8>> {
-    let client = http_client::client(8, 20, |builder| {
+async fn download(url: &Url, route: Route) -> Result<Vec<u8>> {
+    let client = route.client(8, 20, |builder| {
         // Some providers select the share-link feed by client compatibility.
         let builder = builder.user_agent(concat!(
             "RayKoi/",
             env!("CARGO_PKG_VERSION"),
             " (compatible; v2rayN)"
         ));
-        if loopback(&url) {
-            // Do not forward local tokens to a proxy or resolve localhost via DNS.
+        if loopback(url) {
+            let local = (Ipv4Addr::LOCALHOST, 0).into();
             builder
-                .no_proxy()
-                .resolve("localhost", (Ipv4Addr::LOCALHOST, 0).into())
+                .resolve("localhost", local)
+                .resolve("localhost.", local)
         } else {
             builder.https_only(true)
         }
     })?;
     let mut response = client
-        .get(url)
+        .get(url.clone())
         .send()
         .await
         .map_err(http_client::request_error)?;
-    ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "订阅服务返回 HTTP {}，预期 HTTP 200",
-        response.status().as_u16()
-    );
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(http_client::network_error(format!(
+            "订阅服务返回 HTTP {}，预期 HTTP 200",
+            response.status().as_u16()
+        )));
+    }
     // A compressed or chunked response may have no advertised decoded length.
     ensure!(
         response.content_length().unwrap_or(0) <= MAX_BYTES as u64,
@@ -214,7 +217,13 @@ mod tests {
             }));
             socket.write_all(&response).unwrap();
         });
-        let result = fetch(&format!("http://localhost:{port}/list?token=private#local"));
+        let result = fetch(
+            &format!("http://localhost:{port}/list?token=private#local"),
+            Some(Ports {
+                http: port,
+                socks: 10808,
+            }),
+        );
         server.join().unwrap();
         if let Err(error) = &result {
             assert!(!format!("{error:#}").contains("private"));

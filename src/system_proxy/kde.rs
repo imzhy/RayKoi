@@ -43,7 +43,47 @@ pub(super) const DESKTOP: Plasma = Plasma {
     home: None,
 };
 
+pub(super) fn https_proxy() -> Option<String> {
+    DESKTOP.manual_proxy()
+}
+
+fn proxy_url(value: &str, fallback: &str) -> Option<String> {
+    validate(value).ok()?;
+    let value = value.trim();
+    let (scheme, address) = value.split_once("://").unwrap_or((fallback, value));
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        "socks" | "socks5" | "socks5h" => "socks5h",
+        _ => return None,
+    };
+    // KIO normally stores the port after a space. Also accept a URL
+    // written directly into kioslaverc with a colon before the port.
+    let address = address.strip_suffix('/').unwrap_or(address);
+    let (host, port) = address.rsplit_once([' ', ':'])?;
+    let host = host
+        .parse::<std::net::Ipv6Addr>()
+        .map(url::Host::Ipv6)
+        .or_else(|_| url::Host::parse(host))
+        .ok()?;
+    let port = port.parse::<std::num::NonZeroU16>().ok()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
 impl Plasma {
+    fn manual_proxy(&self) -> Option<String> {
+        if self.read_key("ProxyType").ok()?? != "1" {
+            return None;
+        }
+        [
+            ("httpsProxy", "http"),
+            ("httpProxy", "http"),
+            ("socksProxy", "socks5h"),
+        ]
+        .into_iter()
+        .find_map(|(key, fallback)| proxy_url(&self.read_key(key).ok()??, fallback))
+    }
+
     fn tool(&self, binary: &str) -> Result<Command> {
         let mut cmd = Command::new(binary);
         cmd.stdin(Stdio::null()).stderr(Stdio::null());
@@ -221,6 +261,28 @@ mod tests {
     use crate::system_proxy::{FILE, enable, recover_with};
 
     #[test]
+    fn read_kio_endpoints_and_plain_urls() {
+        for (value, expected) in [
+            ("http://proxy.example 8080", "http://proxy.example:8080"),
+            ("https://proxy.example:8443/", "https://proxy.example:8443"),
+            ("[::1]:3128", "http://[::1]:3128"),
+            ("socks://::1 1080", "socks5h://[::1]:1080"),
+        ] {
+            assert_eq!(proxy_url(value, "http").as_deref(), Some(expected));
+        }
+        for value in [
+            "http://user:pass@proxy.example 8080",
+            "file://proxy.example 8080",
+            "proxy.example/path 8080",
+            "proxy.example 65536",
+            "proxy.example 0",
+            "",
+        ] {
+            assert_eq!(proxy_url(value, "http"), None);
+        }
+    }
+
+    #[test]
     fn prefer_matching_config_tools_and_never_mix_versions() {
         assert_eq!(select_tools("5", |_| true), Some(KF5));
         assert_eq!(select_tools("6", |_| true), Some(KF6));
@@ -273,12 +335,17 @@ mod tests {
         assert_eq!(before[0], None);
         assert_eq!(before[2], Some(String::new()));
         assert_eq!(before[3].as_deref(), Some("2"));
+        assert_eq!(plasma.manual_proxy(), None);
         enable(&plasma, dir.path(), 10809, 10808)?;
         assert!(!dir.path().join(FILE).exists());
         assert!(dir.path().join(Plasma::JOURNAL).exists());
         assert_eq!(plasma.read()?, Plasma::local(10809, 10808));
         before[0] = Some("http://manual.example 8000".into());
         plasma.write_key("httpProxy", before[0].as_deref())?;
+        assert_eq!(
+            plasma.manual_proxy().as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
         recover_with(&plasma, dir.path())?;
         assert_eq!(plasma.read()?, before);
         assert!(!dir.path().join(Plasma::JOURNAL).exists());
