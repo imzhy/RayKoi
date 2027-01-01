@@ -76,7 +76,9 @@ def main():
     parser.add_argument("--archive-dir", type=Path, help="Local upstream archives and gpl-3.0.txt")
     args = parser.parse_args()
     try:
+        shared_license = ROOT / ".runtime" / "assets" / "gpl-3.0.txt"
         gpl = read_verified(args.archive_dir, "gpl-3.0.txt", GPL_SHA256,
+                            shared_license.as_uri(),
                             "https://www.gnu.org/licenses/gpl-3.0.txt")
         for target in RELEASES if args.platform == "all" else [args.platform]:
             install(target, args.archive_dir, gpl)
