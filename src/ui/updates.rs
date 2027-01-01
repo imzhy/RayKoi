@@ -21,17 +21,9 @@ pub(super) struct Updates {
     countdown: Countdown,
 }
 
-pub(super) struct Prepared {
-    pub file: Verified,
-    // Standalone packages do not have a GitHub release or a trusted remote digest.
-    pub offline: Option<(semver::Version, bool)>,
-}
-
 impl Updates {
     pub(super) fn channel_changed(&mut self) {
-        if matches!(self.phase, Phase::Installing | Phase::Importing)
-            || self.phase.prepared().is_some_and(|p| p.offline.is_some())
-        {
+        if matches!(self.phase, Phase::Installing) {
             return;
         }
         // Drop the cancellation sender and ignore any already queued results.
@@ -42,7 +34,7 @@ impl Updates {
     }
 
     pub(super) fn has_update(&self) -> bool {
-        self.release.is_some() || self.phase.prepared().is_some()
+        self.release.is_some()
     }
 
     pub(super) fn seconds_left(&self, now: Instant) -> Option<u64> {
@@ -62,11 +54,7 @@ impl Updates {
     pub(super) fn dismiss_package(&mut self) {
         if self.phase.prepared().is_some() {
             self.cancel_countdown();
-            self.phase = if self.release.is_some() {
-                Phase::Available
-            } else {
-                Phase::Idle
-            };
+            self.phase = Phase::Available;
         }
     }
 }
@@ -82,19 +70,13 @@ pub(super) enum Phase {
     Available,
     Downloading(u8, Option<oneshot::Sender<()>>),
     DownloadFailed,
-    Importing,
-    ImportFailed(String),
-    Ready(Prepared),
-    InstallFailed(Prepared),
+    Ready(Verified),
+    InstallFailed(Verified),
     Installing,
 }
 
 impl Phase {
-    pub(super) fn can_import(&self) -> bool {
-        matches!(self, Self::Checking) || (!self.busy() && self.prepared().is_none())
-    }
-
-    pub(super) fn prepared(&self) -> Option<&Prepared> {
+    pub(super) fn prepared(&self) -> Option<&Verified> {
         match self {
             Self::Ready(package) | Self::InstallFailed(package) => Some(package),
             _ => None,
@@ -104,7 +86,7 @@ impl Phase {
     pub(super) fn busy(&self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Downloading(..) | Self::Importing | Self::Installing
+            Self::Checking | Self::Downloading(..) | Self::Installing
         )
     }
 }
@@ -113,8 +95,7 @@ enum Event {
     Checked(Result<Check>),
     Progress(u8),
     Downloaded(Result<Option<Verified>>),
-    Imported(Result<(semver::Version, Verified, bool)>),
-    Installed(Result<()>, Prepared),
+    Installed(Result<()>, Verified),
 }
 
 impl Dashboard {
@@ -122,7 +103,7 @@ impl Dashboard {
         let updates = &self.extra.updates;
         if !self.busy()
             && self.store.data.auto_check_updates
-            && !matches!(updates.phase, Phase::Ready(_) | Phase::InstallFailed(_))
+            && updates.phase.prepared().is_none()
             && updates
                 .last_check
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(86400))
@@ -136,10 +117,10 @@ impl Dashboard {
             return;
         }
         self.extra.updates.last_check = Some(Instant::now());
-        let port = self.running().then_some(self.ports.http);
+        let node = self.request_node();
         let channel = self.store.data.update_channel;
         self.update_worker(Phase::Checking, cx, move |_| {
-            Event::Checked(update::check(port, channel))
+            Event::Checked(update::check(node, channel))
         });
     }
 
@@ -151,60 +132,18 @@ impl Dashboard {
         let Some(release) = updates.release.clone() else {
             return;
         };
-        let port = self.running().then_some(self.ports.http);
+        let node = self.request_node();
         let (tx, cancel) = oneshot::channel();
         self.update_worker(Phase::Downloading(0, Some(tx)), cx, move |events| {
             Event::Downloaded(update::download(
                 &release,
-                port,
+                node,
                 |percent| {
                     let _ = events.try_send(Event::Progress(percent));
                 },
                 cancel,
             ))
         });
-    }
-
-    pub(super) fn choose_package(&mut self, cx: &mut Context<Self>) {
-        if !self.extra.updates.phase.can_import() {
-            return;
-        }
-        let dialog = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let selection = dialog.await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.extra.updates.phase.can_import() {
-                    return;
-                }
-                match selection {
-                    Ok(Ok(Some(mut paths))) => {
-                        if let Some(path) = paths.pop() {
-                            // An automatic check may have started while the picker was open.
-                            let updates = &mut v.extra.updates;
-                            updates.generation = updates.generation.wrapping_add(1);
-                            updates.release = None;
-                            v.update_worker(Phase::Importing, cx, move |_| {
-                                Event::Imported(update::import_offline(&path))
-                            });
-                        }
-                    }
-                    Ok(Ok(None)) => return,
-                    _ => v.fail(tr(
-                        "无法打开文件选择器。",
-                        "Could not open file dialog.",
-                        "ファイルを選択できません。",
-                        "파일 선택 창을 열 수 없습니다.",
-                    )),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     // Start the clock when the dialog is first rendered, even when the tray
@@ -255,7 +194,7 @@ impl Dashboard {
         };
         let ports = self.ports;
         self.update_worker(Phase::Installing, cx, move |_| {
-            Event::Installed(package.file.install(ports), package)
+            Event::Installed(package.install(ports), package)
         });
     }
 
@@ -348,14 +287,6 @@ impl Dashboard {
                 }
                 return;
             }
-            Event::Imported(Ok((version, file, checked))) => Ready(Prepared {
-                file,
-                offline: Some((version, checked)),
-            }),
-            Event::Imported(Err(e)) => {
-                self.fail(e.to_string());
-                ImportFailed(e.to_string())
-            }
             // The user can cancel between the last chunk and delivery of this event.
             Event::Downloaded(_) if matches!(self.extra.updates.phase, Downloading(_, None)) => {
                 Available
@@ -364,10 +295,7 @@ impl Dashboard {
                 self.extra.updates.countdown = Countdown::AwaitingWindow;
                 let dashboard = cx.entity();
                 cx.defer(move |cx| show(dashboard, cx, false));
-                Ready(Prepared {
-                    file,
-                    offline: None,
-                })
+                Ready(file)
             }
             Event::Downloaded(Ok(None)) => Available,
             Event::Downloaded(Err(e)) => {
@@ -406,27 +334,29 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNTDOWN_SECS, Countdown, Duration, Instant, Phase, Prepared, Updates, oneshot};
+    use super::{COUNTDOWN_SECS, Countdown, Duration, Instant, Phase, Release, Updates, oneshot};
 
-    fn prepared() -> Prepared {
+    fn downloaded() -> Updates {
         let file = serde_json::from_value(serde_json::json!({
             "path": "RayKoi-1.0.0-windows-x64.zip", "digest": vec![0u8; 32],
         }))
         .unwrap();
-        Prepared {
-            file,
-            offline: None,
+        Updates {
+            phase: Phase::Ready(file),
+            release: Some(Release {
+                version: semver::Version::new(1, 0, 0),
+                tag: "v1.0.0".into(),
+                package: None,
+            }),
+            countdown: Countdown::AwaitingWindow,
+            ..Default::default()
         }
     }
 
     #[test]
     fn countdown_has_ten_seconds_and_cancel_keeps_the_package() {
         let now = Instant::now();
-        let mut state = Updates {
-            phase: Phase::Ready(prepared()),
-            countdown: Countdown::AwaitingWindow,
-            ..Default::default()
-        };
+        let mut state = downloaded();
         assert_eq!(state.seconds_left(now), Some(10));
         let deadline = now + Duration::from_secs(COUNTDOWN_SECS);
         state.countdown = Countdown::Running(deadline);
@@ -444,29 +374,35 @@ mod tests {
         assert_eq!(state.seconds_left(deadline), None);
         assert!(state.phase.prepared().is_some());
         state.dismiss_package();
-        assert!(!state.has_update());
+        assert!(matches!(state.phase, Phase::Available));
+        assert!(state.has_update());
     }
 
     #[test]
-    fn changing_channels_invalidates_pending_network_work_only() {
+    fn changing_channels_cancels_pending_downloads() {
         let (tx, mut rx) = oneshot::channel();
         let mut state = Updates {
             phase: Phase::Downloading(30, Some(tx)),
             last_check: Some(Instant::now()),
             ..Default::default()
         };
-        assert!(!state.phase.can_import());
         state.channel_changed();
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
         assert!(state.generation != 0 && state.last_check.is_none());
-        assert!(Phase::Checking.can_import());
-        let mut file = prepared();
-        file.offline = Some((semver::Version::new(1, 0, 0), false));
-        state.phase = Phase::Ready(file);
+    }
+
+    #[test]
+    fn changing_channels_clears_a_download_but_preserves_an_active_install() {
+        let mut state = downloaded();
         state.channel_changed();
-        assert!(state.phase.prepared().unwrap().offline.is_some());
+        assert!(matches!(state.phase, Phase::Idle));
+        assert_eq!(state.seconds_left(Instant::now()), None);
+        assert!(!state.has_update());
+        state.phase = Phase::Installing;
+        state.channel_changed();
+        assert!(matches!(state.phase, Phase::Installing));
     }
 }

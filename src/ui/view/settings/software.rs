@@ -22,10 +22,10 @@ impl Dashboard {
                 glyph(IconName::HardDrive, 19., INK),
                 concat!("RayKoi ", env!("CARGO_PKG_VERSION")),
                 tr(
-                    "检查更新、立即升级或选择安装包离线升级",
-                    "Check for updates, upgrade now or select an offline installer",
-                    "更新を確認、今すぐ更新、オフラインパッケージを選択",
-                    "업데이트 확인, 지금 업그레이드 또는 오프라인 설치 파일 선택",
+                    "检查更新、立即升级",
+                    "Check for updates or upgrade now",
+                    "更新を確認、今すぐアップグレード",
+                    "업데이트 확인, 지금 업그레이드",
                 ),
                 Control::Update,
             ),
@@ -141,13 +141,6 @@ impl Dashboard {
                 let label = tr("正在下载", "Downloading", "ダウンロード中", "다운로드 중");
                 return text(format!("{label}  {percent}%"), 12., ACCENT);
             }
-            Importing => tr(
-                "正在读取并校验离线安装包…",
-                "Checking offline package…",
-                "オフラインパッケージを確認中…",
-                "오프라인 설치 파일 확인 중…",
-            ),
-            ImportFailed(error) => return text(error.clone(), 12., DANGER).whitespace_normal(),
             DownloadFailed | InstallFailed(_) => {
                 color = DANGER;
                 tr(
@@ -157,30 +150,7 @@ impl Dashboard {
                     "업데이트 실패. 로그를 확인하거나 다시 시도하세요.",
                 )
             }
-            Ready(package) => {
-                if let Some((version, checked)) = &package.offline {
-                    let warning = if *checked {
-                        tr(
-                            "与本地清单一致。请确认安装包来源可信，升级后将自动重启。",
-                            "Matches the local checksum. Upgrade only if you trust the source. RayKoi will restart.",
-                            "ローカルの検証値と一致。入手元を確認してください。更新後に再起動します。",
-                            "로컬 체크섬과 일치합니다. 신뢰하는 파일만 설치하세요. 업데이트 후 다시 시작됩니다.",
-                        )
-                    } else {
-                        tr(
-                            "无校验清单，无法验证来源。请仅安装可信文件，升级后将自动重启。",
-                            "No checksum file. Only install a package you trust. RayKoi will restart.",
-                            "チェックサムなし。信頼できるファイルのみインストールしてください。更新後に再起動します。",
-                            "체크섬 파일이 없습니다. 신뢰하는 파일만 설치하세요. 업데이트 후 다시 시작됩니다.",
-                        )
-                    };
-                    return text(
-                        format!("{version}  ·  {warning}"),
-                        12.,
-                        if *checked { INK } else { DANGER },
-                    )
-                    .whitespace_normal();
-                }
+            Ready(_) => {
                 color = POSITIVE;
                 tr(
                     "已下载并通过校验。更新时会断开代理并重启 RayKoi。",
@@ -227,27 +197,10 @@ impl Dashboard {
                 },
             ));
         }
-        let offline = || {
-            tr(
-                "选择安装包",
-                "Select installer",
-                "パッケージを選択",
-                "설치 파일 선택",
-            )
-        };
-        if matches!(updates.phase, Checking) {
-            return buttons.child(pages::action(
-                "offline-update",
-                offline(),
-                false,
-                cx,
-                |v, _, cx| v.choose_package(cx),
-            ));
-        }
-        if updates.phase.busy() {
+        if matches!(updates.phase, Downloading(..) | Installing) {
             return buttons;
         }
-        if let Some(package) = updates.phase.prepared() {
+        if updates.phase.prepared().is_some() {
             buttons = buttons
                 .child(pages::action(
                     "show-update",
@@ -256,7 +209,7 @@ impl Dashboard {
                     cx,
                     |v, _, cx| {
                         if let Some(p) = v.extra.updates.phase.prepared()
-                            && let Some(dir) = p.file.path.parent()
+                            && let Some(dir) = p.path.parent()
                         {
                             cx.open_with_system(dir);
                         }
@@ -269,52 +222,42 @@ impl Dashboard {
                     cx,
                     |v, _, _| v.extra.updates.dismiss_package(),
                 ));
-            let label = if package.offline.is_some() {
-                upgrade_label()
-            } else {
-                update_now_label()
-            };
             return buttons.child(pages::action(
                 "install-update",
-                label,
+                update_now_label(),
                 true,
                 cx,
                 |v, _, cx| v.install_update(cx),
             ));
         }
-        buttons = buttons
-            .child(pages::action(
-                "release-page",
-                tr("发布页", "Releases", "リリース", "릴리스"),
-                false,
-                cx,
-                |v, _, cx| {
-                    if let Some(release) = &v.extra.updates.release {
-                        cx.open_url(&format!("{}/tag/{}", update::RELEASES, release.tag));
-                    } else {
-                        cx.open_url(update::RELEASES);
-                    }
-                },
-            ))
-            .child(pages::action(
-                "offline-update",
-                offline(),
-                false,
-                cx,
-                |v, _, cx| v.choose_package(cx),
-            ))
-            .child(pages::action(
-                "check-update",
-                tr(
-                    "检查更新",
-                    "Check for updates",
-                    "更新を確認",
-                    "업데이트 확인",
-                ),
-                false,
-                cx,
-                |v, _, cx| v.check_updates(cx),
-            ));
+        buttons = buttons.child(pages::action(
+            "release-page",
+            tr("发布页", "Releases", "リリース", "릴리스"),
+            false,
+            cx,
+            |v, _, cx| {
+                if let Some(release) = &v.extra.updates.release {
+                    cx.open_url(&format!("{}/tag/{}", update::RELEASES, release.tag));
+                } else {
+                    cx.open_url(update::RELEASES);
+                }
+            },
+        ));
+        if matches!(updates.phase, Checking) {
+            return buttons;
+        }
+        buttons = buttons.child(pages::action(
+            "check-update",
+            tr(
+                "检查更新",
+                "Check for updates",
+                "更新を確認",
+                "업데이트 확인",
+            ),
+            false,
+            cx,
+            |v, _, cx| v.check_updates(cx),
+        ));
         if updates
             .release
             .as_ref()

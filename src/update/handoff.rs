@@ -1,7 +1,7 @@
 //! Prepare the upgrade in a separate process. The GUI stays open on a failed
 //! preflight and shuts down normally (including TUN and proxy restoration)
 //! before any locked Windows files or portable executables are replaced.
-use super::{Verified, offline, portable, suffix_for};
+use super::{Verified, portable, release, suffix_for};
 use crate::{Ports, store};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -237,7 +237,7 @@ fn prepare(request: &Request) -> Result<(Parent, PathBuf, Install)> {
     let package = &request.package;
     let dir = store::directory()?.join("updates").canonicalize()?;
     ensure!(
-        package.path.canonicalize()?.starts_with(&dir),
+        package.path.canonicalize()?.parent() == Some(dir.as_path()),
         "安装包路径无效"
     );
     let suffix = suffix_for(&exe).context("不支持当前平台")?;
@@ -246,7 +246,7 @@ fn prepare(request: &Request) -> Result<(Parent, PathBuf, Install)> {
         .file_name()
         .and_then(|s| s.to_str())
         .context("安装包名称无效")?;
-    let version = offline::package_version(
+    let version = release::package_version(
         name,
         suffix,
         &semver::Version::parse(env!("CARGO_PKG_VERSION"))?,

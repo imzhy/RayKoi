@@ -189,6 +189,18 @@ pub fn supports_auto_proxy() -> bool {
     LinuxDesktop::current().is_some()
 }
 
+/// Read only the active manual proxy. Never switch modes or consult the
+/// recovery journal while making a background HTTP request.
+pub(crate) fn https_proxy() -> Option<String> {
+    #[cfg(windows)]
+    return platform::https_proxy();
+    #[cfg(target_os = "linux")]
+    match LinuxDesktop::current()? {
+        LinuxDesktop::Gnome => platform::https_proxy(),
+        LinuxDesktop::Plasma => kde::https_proxy(),
+    }
+}
+
 pub struct Guard {
     dir: PathBuf,
     pending: Option<Pending>,

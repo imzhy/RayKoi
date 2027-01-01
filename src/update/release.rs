@@ -14,6 +14,23 @@ pub(crate) fn preview_label(pre: &str) -> Option<&'static str> {
         .find(|label| channel.eq_ignore_ascii_case(label))
 }
 
+// Recheck the downloaded artifact in the updater process before installation.
+pub(super) fn package_version(name: &str, suffix: &str, current: &Version) -> Result<Version> {
+    let version = name
+        .strip_prefix("RayKoi-")
+        .and_then(|s| s.strip_suffix(suffix))
+        .and_then(|s| s.strip_suffix('-'))
+        .filter(|s| s.len() <= 128)
+        .and_then(|s| Version::parse(s).ok())
+        .filter(|v| v.pre.is_empty() || preview_label(&v.pre).is_some())
+        .context("安装包名称、版本或安装格式无效")?;
+    ensure!(
+        version.cmp_precedence(current).is_gt(),
+        "安装包版本未高于当前版本"
+    );
+    Ok(version)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Release {
     pub version: Version,
@@ -201,6 +218,43 @@ mod tests {
 
     fn check_list(entries: Vec<Value>, current: &str) -> Result<Option<Release>> {
         parse_list(&serde_json::to_vec(&entries)?, current, Some(SUFFIX))
+    }
+
+    #[test]
+    fn handoff_requires_a_newer_supported_version_and_exact_package_type() -> Result<()> {
+        const ZIP: &str = "windows-x64.zip";
+        let current = Version::parse("1.2.3-beta.1")?;
+        for version in ["1.2.3-beta.2", "1.2.3", "1.3.0-alpha"] {
+            let name = format!("RayKoi-{version}-{ZIP}");
+            assert_eq!(
+                package_version(&name, ZIP, &current)?,
+                Version::parse(version)?
+            );
+        }
+        for suffix in [
+            SUFFIX,
+            "linux-x64.tar.gz",
+            "linux-x64.AppImage",
+            "linux-x64.deb",
+        ] {
+            let name = format!("RayKoi-1.2.3-{suffix}");
+            assert_eq!(
+                package_version(&name, suffix, &current)?,
+                Version::new(1, 2, 3)
+            );
+            assert!(package_version(&name, ZIP, &current).is_err());
+        }
+        for name in [
+            "RayKoi-1.2.3-alpha-windows-x64.zip",
+            "RayKoi-1.2.3-beta.1+build-windows-x64.zip",
+            "RayKoi-1.2.3-rc.1-windows-x64.zip",
+            "RayKoi-v1.2.3-windows-x64.zip",
+            "RayKoi-1.2.3-windows-x64.zip.bak",
+            "other-1.2.3-windows-x64.zip",
+        ] {
+            assert!(package_version(name, ZIP, &current).is_err(), "{name}");
+        }
+        Ok(())
     }
 
     #[test]
