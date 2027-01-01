@@ -123,7 +123,9 @@ jobs:
       - name: Build and verify installers and SHA-256 manifest
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nsis squashfs-tools
+          # The smoke test extracts the DEB without installing its dependencies.
+          sudo apt-get install -y --no-install-recommends nsis squashfs-tools \
+            libxkbcommon-x11-0 libxcb1 libfontconfig1 libdrm2 libegl1 libwayland-client0 libglib2.0-0t64
           mkdir -p .runtime/assets
           mv dist/runtime-x86_64 .runtime/assets/
           python3 scripts/installers.py "$VERSION" --appimage > "dist/RayKoi-SHA256SUMS-$VERSION"
