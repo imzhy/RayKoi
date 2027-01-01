@@ -13,6 +13,7 @@ impl ThemeChoice {
 impl Dashboard {
     pub(super) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let blocked = self.busy() || self.tun_enabled();
+        let channel = self.store.data.update_channel.effective();
         let rules = self.store.data.rules.clone();
         let result = self.store.reload_settings(|next| {
             ensure!(
@@ -28,6 +29,9 @@ impl Dashboard {
         });
         match result {
             Ok(()) => {
+                if channel != self.store.data.update_channel.effective() {
+                    self.extra.updates.channel_changed();
+                }
                 self.bind(window, cx);
                 self.notice(tr(
                     "配置已重新加载。",
@@ -138,6 +142,8 @@ impl Dashboard {
     }
 
     pub(super) fn bind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.extra.add_menu = false;
+        self.extra.dialog = None;
         #[cfg(target_os = "linux")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -162,6 +168,16 @@ impl Dashboard {
             window,
             cx,
         ));
+        if crate::update::preview_label().is_none() {
+            self.extra.update_channel = Some(self.preference_select(
+                &[UpdateChannel::Stable, UpdateChannel::Preview],
+                |db| db.update_channel,
+                |db, channel| db.update_channel = channel,
+                |v, _, _| v.extra.updates.channel_changed(),
+                window,
+                cx,
+            ));
+        }
         let db = &self.store.data;
         if let Some(t) = &self.tray {
             t.set_running(self.running());
@@ -211,6 +227,7 @@ impl Dashboard {
             |v, input, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     v.extra.query = input.read(cx).value().to_string();
+                    v.extra.nodes.reset_search();
                     v.reindex();
                     v.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     v.pending_delete = None;
@@ -248,6 +265,7 @@ impl Dashboard {
         }
     }
     pub(super) fn screen(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        self.extra.add_menu = false;
         self.pending_delete = None;
         self.extra.offset = 0;
         if screen == Screen::Preferences {
@@ -265,51 +283,12 @@ impl Dashboard {
         if let Some(run) = &self.extra.testing {
             run.cancel_if_stale(db);
         }
-        let q = self.extra.query.trim().to_lowercase();
-        let mut visible: Vec<_> = db
+        self.extra
             .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                if !q.is_empty() {
-                    let node = n.node();
-                    let feed = n
-                        .feed
-                        .and_then(|id| db.feed(id))
-                        .map(|s| s.name())
-                        .unwrap_or_default();
-                    if !format!(
-                        "{} {} {} {} {feed}",
-                        node.name,
-                        node.address,
-                        node.protocol(),
-                        crate::engine::Core::for_node(&node).name()
-                    )
-                    .to_lowercase()
-                    .contains(&q)
-                    {
-                        return None;
-                    }
-                }
-                Some(i)
-            })
-            .collect();
-        let score = |i: &usize| {
-            self.extra
-                .scores
-                .get(&db.nodes[*i].id)
-                .copied()
-                .unwrap_or_default()
-        };
-        match self.extra.sort {
-            1 => visible.sort_by_cached_key(|&i| db.nodes[i].node().name.to_lowercase()),
-            2 => visible.sort_by_key(|i| score(i).latency.value().unwrap_or(u64::MAX)),
-            3 => visible.sort_by_key(|i| std::cmp::Reverse(score(i).speed.value())),
-            _ => {}
-        }
-        self.extra.visible = visible;
+            .rebuild(db, &self.extra.query, self.extra.sort, &self.extra.scores);
     }
     pub(super) fn add_links(&mut self, links: Vec<String>) -> Result<()> {
+        use crate::i18n::{Language, current};
         let mut next = self.store.data.clone();
         let first = next.nodes.len();
         let count = next.manual(links);
@@ -325,18 +304,18 @@ impl Dashboard {
         if self.state == State::Idle {
             next.selected = Some(next.nodes[first].id);
         }
-        if self.commit(next) {
-            self.reveal();
-            self.extra.screen = Screen::Library;
-            use crate::i18n::{Language, current};
-            self.notice(match current() {
-                Language::Chinese => format!("已保存 {count} 个新节点。"),
-                Language::English => format!("Saved {count} new nodes."),
-                Language::Japanese => format!("新しいノードを {count} 件保存しました。"),
-                Language::Korean => format!("새 노드 {count}개를 저장했습니다."),
-            });
-            self.start_selected();
+        if !self.commit(next) {
+            anyhow::bail!("{}", self.message);
         }
+        self.reveal();
+        self.extra.screen = Screen::Library;
+        self.notice(match current() {
+            Language::Chinese => format!("已保存 {count} 个新节点。"),
+            Language::English => format!("Saved {count} new nodes."),
+            Language::Japanese => format!("新しいノードを {count} 件保存しました。"),
+            Language::Korean => format!("새 노드 {count}개를 저장했습니다."),
+        });
+        self.start_selected();
         Ok(())
     }
     pub(super) fn save_rules(&mut self, cx: &App) {
@@ -378,78 +357,65 @@ impl Dashboard {
             }
         }
     }
-    pub(super) fn import_links(
-        &mut self,
-        job: impl FnOnce() -> Result<Vec<String>> + Send + 'static,
-        failure: fn() -> &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn import_file(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.extra.importing {
             return;
         }
         self.extra.importing = true;
-        self.notice(tr(
-            "正在导入节点…",
-            "Importing nodes…",
-            "ノードをインポート中…",
-            "노드 가져오는 중…",
-        ));
-        let task = cx.background_executor().spawn(async move { job() });
-        cx.spawn(async move |this, cx| {
-            let output = task.await;
-            let _ = this.update(cx, |v, cx| {
-                v.extra.importing = false;
-                match output {
-                    Ok(links) => {
-                        if let Err(e) = v.add_links(links) {
-                            v.fail(e.to_string());
-                        }
-                    }
-                    Err(e) => v.fail_with(failure(), e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn import_file(&mut self, cx: &mut Context<Self>) {
-        if self.extra.importing {
-            return;
-        }
         let dialog = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
-        cx.spawn(async move |this, cx| {
-            let selection = dialog.await;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match dialog.await {
+                Ok(Ok(files)) => files.and_then(|mut paths| paths.pop()),
+                _ => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.extra.importing = false;
+                        v.fail(tr(
+                            "无法打开文件选择器，请检查桌面门户",
+                            "File dialog unavailable. Check your desktop portal.",
+                            "ファイルを選択できません。デスクトップポータルを確認してください。",
+                            "파일 선택 창을 열 수 없습니다. 데스크톱 포털을 확인하세요.",
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(path) = path else {
+                let _ = this.update(cx, |v, _| v.extra.importing = false);
+                return;
+            };
             let _ = this.update(cx, |v, cx| {
-                match selection {
-                    Ok(Ok(Some(mut files))) => {
-                        if let Some(path) = files.pop() {
-                            v.import_links(
-                                move || transfer::read(&path),
-                                || {
-                                    tr(
-                                        "导入失败，请选择节点列表或二维码图片。",
-                                        "Import failed. Choose a node list or QR image.",
-                                        "インポートできません。ノード一覧か QR コード画像を選択してください。",
-                                        "가져오지 못했습니다. 노드 목록 또는 QR 코드 이미지를 선택하세요.",
-                                    )
-                                },
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(Ok(None)) => return,
-                    _ => v.fail(tr(
-                        "无法打开文件选择器，请检查桌面门户",
-                        "File dialog unavailable. Check your desktop portal.",
-                        "ファイルを選択できません。デスクトップポータルを確認してください。",
-                        "파일 선택 창을 열 수 없습니다. 데스크톱 포털을 확인하세요.",
-                    )),
+                v.notice(tr(
+                    "正在导入节点…",
+                    "Importing nodes…",
+                    "ノードをインポート中…",
+                    "노드 가져오는 중…",
+                ));
+                cx.notify();
+            });
+            let result = executor.spawn(async move { transfer::read(&path) }).await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.extra.importing = false;
+                match result {
+                    Ok(links) => match v.add_links(links) {
+                        Ok(()) => v.clear_node_search(window, cx),
+                        Err(e) => v.fail(e.to_string()),
+                    },
+                    Err(e) => v.fail_with(
+                        tr(
+                            "导入失败，请选择节点列表或二维码图片。",
+                            "Import failed. Choose a node list or QR image.",
+                            "インポートできません。ノード一覧か QR コード画像を選択してください。",
+                            "가져오지 못했습니다. 노드 목록 또는 QR 코드 이미지를 선택하세요.",
+                        ),
+                        e,
+                    ),
                 }
                 cx.notify();
             });

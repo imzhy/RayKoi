@@ -23,13 +23,13 @@ pub struct Node {
     pub path: String,
     pub host: String,
     pub sni: String,
-    auth: Auth,
-    security: Security,
-    websocket: bool,
+    pub(crate) auth: Auth,
+    pub(crate) security: Security,
+    pub(crate) websocket: bool,
 }
 
 #[derive(Clone)]
-enum Auth {
+pub(crate) enum Auth {
     Vless { id: Uuid, flow: String },
     Vmess { id: Uuid, cipher: String },
     Trojan { password: String },
@@ -39,7 +39,7 @@ enum Auth {
 }
 
 #[derive(Clone)]
-enum Security {
+pub(crate) enum Security {
     None,
     Tls {
         fingerprint: String,
@@ -262,7 +262,7 @@ pub fn parse(link: &str) -> Result<Node> {
     let link = link.trim();
     ensure!(link.len() <= 16 * 1024, "节点链接过长");
     ensure!(!link.contains(char::is_control), "请一次导入一个节点");
-    let (scheme, body) = link.split_once("://").context("请粘贴完整的节点链接")?;
+    let (scheme, body) = link.split_once("://").context("请提供完整的节点链接")?;
     match scheme.to_ascii_lowercase().as_str() {
         "ss" => return shadowsocks::parse(body),
         "vmess" => return vmess::parse(body),

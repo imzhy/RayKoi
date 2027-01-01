@@ -11,7 +11,7 @@ import time
 from PIL import Image
 from Xlib import X, display
 
-from desktop import has_logo, wait_for, xdo
+from desktop import NAV, file_chooser, has_logo, wait_for, xdo
 from e2e import process, timeout_handler
 
 
@@ -40,7 +40,7 @@ def run(args, env, dpy):
     dpy.sync()
     with process(["xcompmgr", "-n"], env) as compositor:
         wait_for(lambda: owner("_NET_WM_CM_S0"), "No active X11 compositor")
-        with process([str(args.client.resolve())], env) as gui:
+        with file_chooser(Path(env["HOME"])) as import_file, process([str(args.client.resolve())], env) as gui:
             wid = xdo("search", "--onlyvisible", "--sync", "--name", "^RayKoi$").splitlines()[0]
             window = dpy.create_resource_object("window", int(wid))
             print("Composite active, window depth", window.get_geometry().depth, flush=True)
@@ -56,8 +56,8 @@ def run(args, env, dpy):
                     image = Image.frombytes("RGB", size, raw.data, "raw", "BGRX")
                     client = image.crop((pos.x, pos.y, pos.x + geom.width, pos.y + geom.height))
                     colors = {rgb: count for count, rgb in client.getcolors(geom.width * geom.height)}
-                    # The middle of the custom title bar is a clear drag area.
-                    title = client.crop((130, 5, geom.width - 145, 44))
+                    # The drag area ends before GitHub and starts after the preview badge.
+                    title = client.crop((176, 5, geom.width - 184, 44))
                     clear = sum(title.convert("L").histogram()[230:250])
                     logo = has_logo(client)
                     white, row, leaked = [colors.get(c, 0) for c in
@@ -83,17 +83,17 @@ def run(args, env, dpy):
             if frame is None or len(frame.value) != 4 or frame.value[2] > 8:
                 raise RuntimeError("Expected a RayKoi window without an Openbox title bar")
             xdo("windowfocus", wid)
-            with process(["xclip", "-quiet", "-selection", "clipboard"], env) as clip:
-                clip.stdin.write(b"vless://00112233-4455-4677-8899-aabbccddeeff@host.invalid:443"
-                                 b"?type=ws&security=tls&path=%2Fdemo#Composite")
-                clip.stdin.close()
-                time.sleep(0.2)
-                xdo("key", "ctrl+v")
-                width, row = check("pasted", selected=True)
+            xdo("mousemove", "--window", wid, *map(str, NAV["nodes"]))
+            time.sleep(0.15)
+            xdo("click", "1")
+            time.sleep(0.4)
+            import_file(wid, "vless://00112233-4455-4677-8899-aabbccddeeff@host.invalid:443"
+                             "?type=ws&security=tls&path=%2Fdemo#Composite")
+            width, row = check("imported", selected=True)
             # The sidebar has fixed width. The selected row should grow with the window.
             xdo("windowsize", wid, str(width + 64), "720")
             check("resized", selected=True, min_width=width + 50, min_row=row + 2000)
-            print("PASS visible initial frame, clipboard redraw and resize under X11 Composite")
+            print("PASS visible initial frame, file import redraw and resize under X11 Composite")
 
             def dimensions():
                 geom = window.get_geometry()

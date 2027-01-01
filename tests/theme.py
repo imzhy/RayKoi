@@ -90,6 +90,8 @@ def run(client, root):
 
         try:
             initial = path.read_bytes()
+            defaults = json.loads(initial)
+            assert defaults["auto_check_updates"] is True and defaults["update_channel"] == "stable"
             expect("system", True)
             signal(2)
             expect("system", False)
@@ -116,6 +118,7 @@ def run(client, root):
             expect("system", True)
             signal(0)
             expect("system", False)
+            assert json.loads(path.read_text()) == defaults
             print("PASS live portal changes, fixed light/dark and resuming system theme")
         finally:
             dpy.close()

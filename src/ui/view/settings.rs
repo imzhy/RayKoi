@@ -80,6 +80,7 @@ enum Control {
     Language,
     Toggle(Toggle, bool),
     Update,
+    UpdateChannel,
     Config,
     Project(&'static str),
     Manual,
@@ -298,10 +299,10 @@ impl Dashboard {
                         ),
                         if self.proxy_supported {
                             tr(
-                                "开启时自动关闭虚拟网卡。关闭后本地代理继续运行。",
-                                "Enabling this stops the virtual adapter. Turning it off keeps the local proxy running.",
-                                "オンにすると仮想アダプターを停止します。オフでもローカルプロキシは動作します。",
-                                "켜면 가상 어댑터가 꺼집니다. 꺼도 로컬 프록시는 계속 실행됩니다.",
+                                "开启后关闭 TUN。退出时还原设置，重启后恢复此开关。",
+                                "Turns off TUN. RayKoi restores system settings on exit and remembers this switch on restart.",
+                                "TUN をオフにします。終了時にシステム設定を元に戻し、次回起動時にこのスイッチを復元します。",
+                                "TUN이 꺼집니다. 종료 시 시스템 설정을 되돌리고 다음 시작 시 이 스위치 상태를 복원합니다.",
                             )
                         } else {
                             tr(
@@ -326,10 +327,10 @@ impl Dashboard {
                             "TUN 가상 어댑터",
                         ),
                         tr(
-                            "开启时自动关闭系统代理并请求管理员权限，仅本次运行有效。",
-                            "Enabling this turns off the system proxy and requests admin access for this session.",
-                            "システムプロキシをオフにし、今回の起動中のみ管理者権限を求めます。",
-                            "켜면 시스템 프록시가 꺼지고 이번 세션에만 관리자 권한을 요청합니다.",
+                            "开启后关闭系统代理。退出时停止，重启时重新请求授权。",
+                            "Turns off the system proxy. TUN stops on exit and requests authorization again on restart.",
+                            "システムプロキシをオフにします。終了時に TUN を停止し、次回起動時に再度認証を求めます。",
+                            "시스템 프록시가 꺼집니다. 종료 시 TUN을 중지하고 다음 시작 시 다시 권한을 요청합니다.",
                         ),
                         Control::Toggle(Toggle::Tun, self.tun_enabled()),
                     ),
@@ -447,6 +448,12 @@ impl Dashboard {
             .rounded(px(7.));
         let card = match item.control {
             Control::Update => card.child(self.update_buttons(cx)),
+            Control::UpdateChannel => card.children(
+                self.extra
+                    .update_channel
+                    .as_ref()
+                    .map(|state| dropdown("update-channel", item.title, state)),
+            ),
             Control::Theme => card.children(
                 self.extra
                     .theme

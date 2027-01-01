@@ -13,7 +13,8 @@ import time
 from Xlib import X, display
 
 from desktop import (
-    NAV, PREFS, SWITCH_FIRST, SYSTEM_PROXY, THEME_OPTIONS, open_ui, settings_palette, wait_for, xdo,
+    NAV, PREFS, SWITCH_X, SYSTEM_PROXY, THEME_OPTIONS, add_action, file_chooser, library_row,
+    node_highlighted, open_ui, settings_palette, switch_off, wait_for, xdo,
 )
 from e2e import fixture, listening, process, timeout_handler
 
@@ -67,7 +68,9 @@ def run(args, lab):
     opener = lab.directory / "xdg-open"
     opener.write_text('#!/bin/sh\necho "$1" > "$HOME/opened-url"\n')
     opener.chmod(0o700)
-    env["PATH"] = str(lab.directory) + os.pathsep + env["PATH"]
+    # On WSL the URL opener tries Windows PowerShell before xdg-open.
+    # Keep it inside the private Linux test session.
+    env["PATH"] = str(lab.directory) + os.pathsep + os.defpath
     profile = root / "raykoi/profiles.v1"
     settings = profile.with_name("settings.json")
     # Keep the loopback fixture independent of GitHub and of future releases.
@@ -88,7 +91,6 @@ def run(args, lab):
         return traffic_dir / (hashlib.sha256(identity).hexdigest() + ".json")
 
     def assert_unmetered():
-        assert not profile.with_name("traffic.v2.json").exists()
         assert not list(traffic_dir.glob("*.json")), "Counted direct or blocked traffic"
 
     def paste(content):
@@ -150,11 +152,6 @@ def run(args, lab):
         patch = window.get_image(x - 12, y - 4, 12, 8, X.ZPixmap, 0xffffffff)
         return patch.data.count(bytes.fromhex("af5928")) > 50
 
-    def switch_off(window, x, y):
-        # An inactive settings switch has a gray knob at its left end.
-        patch = window.get_image(x - 18, y - 6, 16, 12, X.ZPixmap, 0xffffffff)
-        return patch.data.count(bytes.fromhex("796b62")) > 50
-
     def speed_curves(window):
         # The 1 px strokes blend with the background. Check the hue of both
         # traces inside the plot, clear of legends, axes and the zero baseline.
@@ -180,23 +177,30 @@ def run(args, lab):
 
     argv = [str(args.client.resolve()), "--socks-port", str(lab.socks_port),
             "--http-port", str(lab.http_port)]
-    with process(argv, env) as gui:
+    with file_chooser(lab.directory) as import_file, process(argv, env) as gui:
         win = open_ui(gui)
         wait_indicator(10, NAV["home"][1])
         shot("home")
+        click(512, 392)  # The empty home page opens the node library.
+        wait_indicator(10, NAV["nodes"][1])
+        select(*NAV["home"])
+        print("PASS select a node from the empty home page")
+        click(699, 17)  # GitHub, immediately left of the three window controls.
+        wait_for(lambda: opened.exists() and opened.read_text().strip() ==
+                 "https://github.com/imzhy/RayKoi", "Title bar did not open the RayKoi repository")
         select(*NAV["routes"])
         shot("routes")
         select_route(434, 130)
         click(773, 81)
-        wait_for(lambda: profile.exists() and read()["rules"]["mode"] == "Direct",
+        wait_for(lambda: preferences().get("rules", {}).get("mode") == "Direct",
                  "Direct mode was not saved")
         wait_running("Saving Direct without a node did not start the proxy")
         lab.check()
         assert proxy_mode() == b"'none'"
         print("PASS direct routing without any nodes")
         select(*NAV["nodes"])
-        paste(lab.link() + "\ntrojan://pass@localhost:443?security=tls#other")
-        assert len(read()["nodes"]) == 2
+        import_file(win, lab.link() + "\ntrojan://pass@localhost:443?security=tls#other")
+        wait_for(lambda: len(read()["nodes"]) == 2, "Initial batch import failed")
         selected = read()["nodes"][0]["id"]
         assert read()["selected"] == selected
         wait_running("Batch import stopped the local proxy")
@@ -222,9 +226,9 @@ def run(args, lab):
         click(400, 523)
         xdo("type", "127.0.0.1")
         click(773, 81)
-        wait_for(lambda: read()["rules"]["internal_dns"] == "127.0.0.1",
+        wait_for(lambda: preferences()["rules"]["internal_dns"] == "127.0.0.1",
                  "Direct DNS was not saved")
-        assert read()["rules"]["mode"] == "China"
+        assert preferences()["rules"]["mode"] == "China"
         wait_running("Geo/DNS config rejected")
         time.sleep(1.0)
         select(*NAV["nodes"])
@@ -235,7 +239,7 @@ def run(args, lab):
         select(*NAV["routes"])
         select_route(279, 130)
         click(773, 81)
-        wait_for(lambda: read()["rules"]["mode"] == "Proxy", "Proxy mode was not saved")
+        wait_for(lambda: preferences()["rules"]["mode"] == "Proxy", "Proxy mode was not saved")
         wait_running("Applying Proxy mode did not restart the local proxy")
         select(*NAV["home"])
         # Start the graph at rest and let the previous session flush.
@@ -251,15 +255,15 @@ def run(args, lab):
         select(*NAV["prefs"])
         wait_indicator(187, PREFS["appearance"][1])
         shot("settings")
-        assert preferences()["language"] == "system"
-        assert preferences()["theme"] == "system" and "dark" not in preferences()
-        assert "nodes" not in preferences() and "feeds" not in preferences()
-        assert "auto_proxy" not in preferences()
+        saved = preferences()
+        assert saved["language"] == "system" and saved["theme"] == "system"
+        assert saved["auto_check_updates"] is False and saved["update_channel"] == "stable"
+        assert "nodes" not in saved and "feeds" not in saved
         wait_window(lambda w: switch_on(w, *PREFS["proxy"]), "Settings lost system proxy state")
         click(*PREFS["proxy"])
         wait_window(lambda w: switch_off(w, *PREFS["proxy"]), "System proxy switch stayed on")
         wait_for(lambda: proxy_mode() == b"'none'", "Settings did not restore system proxy")
-        assert "auto_proxy" not in preferences()
+        assert preferences() == saved, "Toggling the system proxy rewrote preferences"
         wait_running("Turning off system proxy also stopped the local proxy")
         xdo("key", "ctrl+f")
         xdo("type", "tun")
@@ -408,43 +412,34 @@ def run(args, lab):
         assert list(traffic_dir.glob("*.json")) == [selected_path]
         print("PASS appearance, language, traffic and persistence")
         if args.qr:
-            with process(["xclip", "-quiet", "-selection", "clipboard", "-t", "image/png"], env) as clip:
-                clip.stdin.write(args.qr.read_bytes())
-                clip.stdin.close()
-                time.sleep(0.4)
-                xdo("key", "ctrl+v")
-                time.sleep(1.0)
-                shot("qr")
-                wait_for(lambda: len(read()["nodes"]) == 3, "Clipboard QR failed")
-                assert read()["selected"] == selected, "QR import replaced the active node"
-                lab.check()
-            print("PASS node import from clipboard QR")
+            import_file(win, args.qr.read_bytes())
+            wait_for(lambda: len(read()["nodes"]) == 3, "QR image import failed")
+            shot("qr")
+            assert "batch" not in read()["nodes"][2]
+            assert read()["selected"] == selected, "QR import replaced the active node"
+            lab.check()
+            print("PASS node import from QR image file")
         # Use distinct endpoints and reversed names to detect a stale index.
         before = len(read()["nodes"])
-        paste("\n".join(f"trojan://test@node-{i}.example:443?security=tls#Test-{i:02}"
-                        for i in range(12, 0, -1)))
-        wait_for(lambda: len(read()["nodes"]) == before + 12, "Batch paste failed")
-        assert read()["selected"] == selected, "Batch paste replaced the active node"
+        import_file(win, "\n".join(f"trojan://test@node-{i}.example:443?security=tls#Test-{i:02}"
+                                   for i in range(12, 0, -1)))
+        wait_for(lambda: len(read()["nodes"]) == before + 12, "Batch import failed")
+        assert read()["selected"] == selected, "Batch import replaced the active node"
         lab.check()
         nodes = read()["nodes"]
 
-        def expect_selection(index, offset=0):
-            x, y = SWITCH_FIRST
-            click(x, y + offset)
+        def expect_selection(index, y=library_row(1)):
+            click(SWITCH_X, y)
             wait_for(lambda: read()["selected"] == nodes[index]["id"],
                      f"Wrong selection, expected node {index}")
             wait_running(f"Switching to node {index} stopped the proxy")
-
-            def highlighted(window):
-                row = window.get_image(181, y + offset - 18, 640, 36, X.ZPixmap, 0xffffffff)
-                return row.data.count(bytes.fromhex("4a3223")) > 16000
-
-            wait_window(highlighted, "Running node is not highlighted in the dark theme")
+            wait_window(lambda w: node_highlighted(w, y, dark=True),
+                        "Running node is not highlighted in the dark theme")
 
         # At the end the 482 px viewport holds ten 46 px rows and a partial row.
         xdo("key", "Page_Down")
         time.sleep(0.4)
-        expect_selection(-10, offset=22)
+        expect_selection(-10, y=library_row(0) + 22)
         assert selected_history() != selected_path and not selected_history().exists()
         select(*NAV["traffic"])
         click(246, 219)
@@ -456,6 +451,14 @@ def run(args, lab):
         time.sleep(0.4)
         expect_selection(0)
         assert selected_history() == selected_path and traffic_saved()
+        click(225, library_row(0))
+        wait_window(lambda w: not node_highlighted(w, library_row(1), dark=True),
+                    "Group did not collapse")
+        assert read()["selected"] == selected
+        click(225, library_row(0))
+        wait_window(lambda w: node_highlighted(w, library_row(1), dark=True),
+                    "Group did not expand")
+        print("PASS collapsing and expanding the active group preserves selection")
         select(*NAV["home"])
         xdo("key", "ctrl+f")
         wait_indicator(10, NAV["nodes"][1])
@@ -466,7 +469,84 @@ def run(args, lab):
         expect_selection(-1)
         click(217, 125)
         expect_selection(before)
+        # A search with just one match still has its original batch header.
+        xdo("key", "ctrl+f", "ctrl+a")
+        xdo("type", "--delay", "60", "Test-01")
+        xdo("key", "Escape")
+        time.sleep(0.4)
+        expect_selection(-1)
         print("PASS continuous keyboard scrolling, search, sorting and restoring default order")
+        # Submitting the default VLESS form and switching to a password-based
+        # protocol must each produce one independent node, even with a search active.
+        for index, protocol in enumerate(("vless", "trojan"), start=1):
+            add_action(win, "node")
+            if protocol == "trojan":
+                click(263, 249)
+                click(272, 350)
+                click(240, 343)
+            else:
+                click(240, 312)
+            paste(f"{protocol}.example")
+            if protocol == "vless":
+                click(245, 375)
+                paste("00112233-4455-4677-8899-aabbccddeeff")
+            else:
+                click(245, 406)
+                paste("test@pass")
+            xdo("key", "Return")
+            wait_for(lambda: len(read()["nodes"]) == len(nodes) + index,
+                     f"Could not add {protocol} from the node form")
+            added = read()["nodes"][-1]
+            assert added["link"].startswith(protocol + "://") and "batch" not in added
+            assert read()["selected"] == nodes[-1]["id"]
+        print("PASS manual VLESS and Trojan entry, protocol switching and input paste")
+
+        # Opening the form focuses the link textarea. Pasting changes the draft only.
+        before = len(read()["nodes"])
+        link = "trojan://demo@link.example:8443?type=ws&path=%2Fchat#Link"
+        add_action(win, "node")
+        paste(link + "\n")
+        shot("node-link")
+        assert len(read()["nodes"]) == before
+        click(660, 611)
+        wait_for(lambda: len(read()["nodes"]) == before + 1, "Link was not saved")
+        assert read()["nodes"][-1]["link"] == link
+
+        add_action(win, "node")
+        paste("trojan://demo@old.example:443#Old")
+        paste(link + "\n" + link)
+        click(660, 580)
+        assert len(read()["nodes"]) == before + 1, "Invalid paste submitted the previous node"
+        click(245, 187)
+        paste("ss://aes-128-gcm:demo@new.example:8388#New")
+        click(510, 312)
+        xdo("key", "ctrl+a")
+        paste("Edited")
+        xdo("key", "Return")
+        wait_for(lambda: len(read()["nodes"]) == before + 2, "Edited link was not saved")
+        assert read()["nodes"][-1]["link"] == "ss://aes-128-gcm%3Ademo@new.example:8388#Edited"
+        assert read()["selected"] == nodes[-1]["id"]
+        print("PASS node link autofill, invalid paste, protocol replacement and edits")
+
+        # The sing-box shortcut must initialize TUIC's UUID and password fields
+        # before the user interacts with the protocol selector.
+        xdo("mousemove", "--window", win, "807", "79")
+        time.sleep(0.4)
+        shot("add-menu")
+        click(752, 432)
+        shot("add-tuic")
+        click(240, 305)
+        paste("tuic.example")
+        click(240, 368)
+        paste("00112233-4455-4677-8899-aabbccddeeff")
+        click(240, 431)
+        paste("demo")
+        xdo("key", "Return")
+        wait_for(lambda: len(read()["nodes"]) == before + 3, "TUIC menu shortcut failed")
+        assert read()["nodes"][-1]["link"].startswith(
+            "tuic://00112233-4455-4677-8899-aabbccddeeff:demo@tuic.example:443?")
+        assert read()["selected"] == nodes[-1]["id"]
+        print("PASS grouped protocol shortcut and TUIC form submission")
         assert gui.poll() is None
 
 
@@ -484,6 +564,7 @@ if __name__ == "__main__":
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(120)
+    # Allow for the extra protocol and clipboard interactions on software rendering.
+    signal.alarm(150)
     with fixture(args.xray) as lab:
         run(args, lab)

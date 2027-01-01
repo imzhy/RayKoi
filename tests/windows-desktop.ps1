@@ -252,15 +252,16 @@ try {
     # The tray callback posts work to the main thread asynchronously.
     Start-Sleep -Milliseconds 500
     $app.Refresh()
-    # HTCAPTION on the brand and empty center, HTCLIENT on the connection header, then
-    # HTMINBUTTON, HTMAXBUTTON (Snap Layouts), and HTCLOSE.
-    foreach ($point in @(@(66,24,2), @(400,24,2), @(-90,81,1), @(-115,17,8), @(-69,17,9), @(-23,17,20))) {
+    # HTCAPTION on the brand, badge area and empty center, HTCLIENT on the connection
+    # header and GitHub link, then HTMINBUTTON, HTMAXBUTTON (Snap Layouts), and HTCLOSE.
+    foreach ($point in @(@(66,24,2), @(125,24,2), @(400,24,2), @(-90,81,1), @(-161,17,1),
+                         @(-115,17,8), @(-69,17,9), @(-23,17,20))) {
         $area = [RayKoiTrayWindowTest]::HitTest($window, $point[0], $point[1])
         if ($area -ne $point[2]) {
             throw "Unexpected hit at ($($point[0]), $($point[1])): got $area, expected $($point[2])"
         }
     }
-    Write-Output 'PASS custom title bar drag area, connection header and three caption buttons'
+    Write-Output 'PASS custom title bar drag area, connection header, GitHub link and three caption buttons'
     $backdrop = Get-RayKoiBackdrop $window
     if ($ExpectedBackdrop -ne 'auto' -and $ExpectedBackdrop -ne $backdrop) {
         throw "Expected $ExpectedBackdrop backdrop, found $backdrop"
@@ -310,9 +311,10 @@ try {
             [RayKoiTrayWindowTest]::Click($window, -61, 233)
             Start-Sleep -Milliseconds 350
             $saved = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
-            if (($saved.auto_check_updates -ne $false) -ne $enabled) {
+            if ($saved.auto_check_updates -isnot [bool] -or $saved.auto_check_updates -ne $enabled) {
                 throw "Expected automatic update checks to be $enabled"
             }
+            if ($saved.update_channel -cne 'stable') { throw 'Expected the saved default channel to be stable' }
         }
         Write-Output 'PASS software update navigation and saved automatic check preference'
     }
@@ -347,8 +349,7 @@ try {
     }
     Write-Output 'PASS isolated RayKoi desktop, tray open callback and normal close'
     if ($Traffic) {
-        if ((Test-Path -LiteralPath (Join-Path $config.FullName 'traffic.v2.json')) -or
-            (Test-Path -Path (Join-Path $config.FullName 'traffic.v3/*.json'))) {
+        if (Test-Path -Path (Join-Path $config.FullName 'traffic.v3/*.json')) {
             throw 'Direct HTTP traffic was recorded in proxy history'
         }
         Write-Output 'PASS direct loopback HTTP request excluded from node usage'

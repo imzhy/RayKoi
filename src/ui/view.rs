@@ -3,6 +3,8 @@ use crate::i18n::{Language, current};
 use controls::{rgb, *};
 use gpui_kit::component::{Icon, IconName, TitleBar, tooltip::Tooltip};
 
+mod add;
+pub(super) use add::AddDialog;
 mod controls;
 mod home;
 mod library;
@@ -41,15 +43,13 @@ impl Dashboard {
         screen: Screen,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let feeds = id == "feeds";
-        let selected =
-            self.extra.screen == screen && (screen != Screen::Library || self.feeds == feeds);
+        let selected = self.extra.screen == screen;
         let mut item = navigation_row(id, label, selected)
             .px(px(11.))
             .gap(px(11.))
             .child(glyph(icon, 16., MUTED))
             .child(text(label, 14., INK));
-        if screen == Screen::Preferences && self.extra.updates.release.is_some() {
+        if screen == Screen::Preferences && self.extra.updates.has_update() {
             item = item.child(div().flex_1()).child(bold(
                 tr("有更新", "Update", "更新あり", "업데이트"),
                 12.,
@@ -57,11 +57,7 @@ impl Dashboard {
             ));
         }
         if screen == Screen::Library {
-            let n = if feeds {
-                self.store.data.feeds.len()
-            } else {
-                self.store.data.nodes.len()
-            };
+            let n = self.store.data.nodes.len();
             if n > 0 {
                 item = item
                     .child(div().flex_1())
@@ -69,11 +65,11 @@ impl Dashboard {
             }
         }
         item.on_click(cx.listener(move |v, _, w, cx| {
-            if screen == Screen::Library && (v.feeds != feeds || selected) {
-                v.toggle_tab(feeds);
+            if screen == Screen::Library && selected {
+                v.reveal();
             }
             v.screen(screen, w, cx);
-            if screen == Screen::Preferences && v.extra.updates.release.is_some() {
+            if screen == Screen::Preferences && v.extra.updates.has_update() {
                 v.extra.settings.anchor = Some(settings::UPDATE_SECTION);
                 v.extra
                     .settings
@@ -89,7 +85,15 @@ impl Dashboard {
             .h_full()
             .gap(px(5.))
             .child(img(crate::icon::TITLE.clone()).size(px(32.)))
-            .child(bold("RayKoi", 16., INK));
+            .child(bold("RayKoi", 16., INK))
+            .children(crate::update::preview_label().map(|label| {
+                bold(label, 11., ACCENT)
+                    .ml(px(2.))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(rgb(SELECTED))
+            }));
 
         // The bar owns dragging and double-clicks. Interactive children occlude
         // its drag hitbox so Windows can also hit-test the caption buttons.
@@ -115,7 +119,28 @@ impl Dashboard {
                 tr("最大化", "Maximize", "最大化", "최대화"),
             )
         };
-        let mut controls = row().flex_none().h_full().items_start();
+        let hint = tr(
+            "在 GitHub 上查看 RayKoi",
+            "View RayKoi on GitHub",
+            "GitHub で RayKoi を表示",
+            "GitHub에서 RayKoi 보기",
+        );
+        let github = quiet_with_hover(LINE)
+            .w(px(46.))
+            .h(px(34.))
+            .id("github")
+            .role(Role::Link)
+            .aria_label(hint)
+            .aria_description(env!("CARGO_PKG_REPOSITORY"))
+            .occlude()
+            .child(glyph(IconName::Github, 18., INK))
+            .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+                cx.open_url(env!("CARGO_PKG_REPOSITORY"));
+            });
+        let mut controls = row().flex_none().h_full().items_start().child(github);
         for (id, area, icon, hint) in [
             (
                 "minimize-control",
@@ -189,13 +214,6 @@ impl Dashboard {
                 "nodes",
                 tr("节点", "Nodes", "ノード", "노드"),
                 IconName::Globe,
-                Screen::Library,
-                cx,
-            ))
-            .child(self.nav_item(
-                "feeds",
-                tr("订阅", "Feeds", "購読", "구독"),
-                IconName::Inbox,
                 Screen::Library,
                 cx,
             ))
@@ -494,6 +512,24 @@ impl Dashboard {
 
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &e.keystroke;
+        if self.extra.updates.seconds_left(Instant::now()).is_some() {
+            if key.key == "escape" {
+                self.extra.updates.cancel_countdown();
+                cx.notify();
+            }
+            return;
+        }
+        if self.extra.dialog.is_some() {
+            if key.key == "escape" {
+                self.close_dialog(window, cx);
+            }
+            return;
+        }
+        if self.extra.add_menu && key.key == "escape" {
+            self.extra.add_menu = false;
+            cx.notify();
+            return;
+        }
         if self.extra.screen == Screen::Preferences {
             self.settings_key(e, window, cx);
             return;
@@ -512,9 +548,10 @@ impl Dashboard {
         if self.extra.screen == Screen::Home
             && !e.is_held
             && key.modifiers.control
-            && (key.key == "v" || (key.key == "f" && !self.store.data.nodes.is_empty()))
+            && key.key == "f"
+            && !self.store.data.nodes.is_empty()
         {
-            self.toggle_tab(false);
+            self.reveal();
             self.screen(Screen::Library, window, cx);
         }
         if self.extra.screen != Screen::Library {
@@ -527,8 +564,7 @@ impl Dashboard {
             return;
         }
         match key.key.as_str() {
-            "v" if key.modifiers.control => self.paste(cx),
-            "f" if key.modifiers.control && !self.feeds && !self.store.data.nodes.is_empty() => {
+            "f" if key.modifiers.control && !self.store.data.nodes.is_empty() => {
                 window.focus(&self.extra.fields[SEARCH].read(cx).focus_handle(cx), cx);
             }
             "pageup" | "pagedown" => {
@@ -614,6 +650,13 @@ impl Render for Dashboard {
                 )));
         }
         let width = (viewport.width - frame.left - frame.right).as_f32();
+        let countdown = self.extra.updates.seconds_left(Instant::now());
+        if countdown.is_some() {
+            self.start_countdown(cx);
+            if !self.focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
         shell
             .text_color(rgb(INK))
             .font_family(current().font())
@@ -622,5 +665,7 @@ impl Render for Dashboard {
             .child(self.title_bar(window, cx))
             .child(self.main_panel(width, panel, cx))
             .child(self.footer(cx))
+            .children(self.extra.dialog.as_ref().map(|dialog| dialog.render(cx)))
+            .children(countdown.map(|seconds| self.update_dialog(seconds, cx)))
     }
 }

@@ -2,21 +2,21 @@
 use super::*;
 
 #[derive(Clone)]
-pub(super) struct Tuic {
-    id: Uuid,
-    password: String,
-    congestion: String,
-    relay: String,
-    disable_sni: bool,
-    zero_rtt: bool,
+pub(crate) struct Tuic {
+    pub(crate) id: Uuid,
+    pub(crate) password: String,
+    pub(crate) congestion: String,
+    pub(crate) relay: String,
+    pub(crate) disable_sni: bool,
+    pub(crate) zero_rtt: bool,
 }
 
 #[derive(Clone)]
-pub(super) struct Hysteria2 {
-    auth: String,
-    obfs_password: Option<String>,
-    gecko: bool,
-    hopping_ports: Option<String>,
+pub(crate) struct Hysteria2 {
+    pub(crate) auth: String,
+    pub(crate) obfs_password: Option<String>,
+    pub(crate) gecko: bool,
+    pub(crate) hopping_ports: Option<String>,
 }
 
 fn parameters(query: &str, tuic: bool) -> Result<Params> {

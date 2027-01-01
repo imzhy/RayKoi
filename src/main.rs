@@ -37,6 +37,8 @@ mod tray;
 mod tun;
 #[cfg(feature = "desktop")]
 mod ui;
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+mod uninstall;
 #[cfg(feature = "desktop")]
 mod update;
 #[cfg(feature = "desktop")]
@@ -62,7 +64,7 @@ impl Ports {
         let core = engine::Core::from_config(&config);
         let binary = core.resolve()?;
         // Only the local stdio caller can select an isolated CA. Never accept
-        // trust material from a subscription or from the clipboard.
+        // trust material from a subscription or an imported node.
         if let Some(path) = ca {
             ensure!(
                 config["outbounds"][0]["streamSettings"]["security"] == "tls"
@@ -112,7 +114,9 @@ fn main() {
 fn fatal(message: &str) -> ! {
     eprintln!("RayKoi: {message}");
     #[cfg(all(windows, feature = "desktop"))]
-    if !std::env::args_os().any(|a| a == "--stdio" || a == "--proxy-watch") {
+    if !std::env::args_os()
+        .any(|a| a == "--stdio" || a == "--proxy-watch" || a == "--purge-local-data")
+    {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
         let msg: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
         // Both strings are NUL-terminated and live until the dialog closes.
@@ -129,6 +133,31 @@ fn fatal(message: &str) -> ! {
 }
 
 fn run() -> Result<()> {
+    #[cfg(all(target_os = "linux", feature = "desktop"))]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--uninstall")])
+    {
+        return uninstall::run();
+    }
+    #[cfg(all(windows, feature = "desktop"))]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--purge-local-data")])
+    {
+        ensure!(
+            update::installed_copy(&std::env::current_exe()?),
+            "请通过 RayKoi 卸载向导清理本地数据"
+        );
+        return store::uninstall(false, || Ok(()));
+    }
+    #[cfg(feature = "desktop")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--apply-update")
+    {
+        return update::apply_update();
+    }
     #[cfg(feature = "desktop")]
     if std::env::args_os()
         .nth(1)
@@ -169,7 +198,7 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            _ => bail!("未知选项。请通过剪贴板或 --stdio 导入节点。"),
+            _ => bail!("未知选项。请通过节点页或 --stdio 导入节点。"),
         }
     }
     ensure!(ports.http != ports.socks, "SOCKS5 和 HTTP 端口不能相同");

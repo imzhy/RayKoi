@@ -37,6 +37,16 @@ Terminal=false
 Categories=Network;
 """
 
+DEB_ACTION = """Actions=Uninstall;
+
+[Desktop Action Uninstall]
+Name=Uninstall RayKoi
+Name[zh_CN]=卸载 RayKoi
+Name[ja]=RayKoi をアンインストール
+Name[ko]=RayKoi 제거
+Exec=/usr/bin/raykoi --uninstall
+"""
+
 
 def write(path, data, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,15 +147,21 @@ Priority: optional
 Maintainer: RayKoi contributors <raykoi@example.invalid>
 Installed-Size: {size}
 Depends: libc6 (>= {libc}), libgcc-s1, libstdc++6, libxcb1, libxkbcommon-x11-0, libfontconfig1, libdrm2, libegl1, libwayland-client0, libglib2.0-0t64 | libglib2.0-0, ca-certificates
-Recommends: libglib2.0-bin, gsettings-desktop-schemas, dconf-gsettings-backend | gsettings-backend, fonts-noto-cjk, libvulkan1, xdg-desktop-portal, pkexec | policykit-1
+Recommends: libglib2.0-bin, gsettings-desktop-schemas, dconf-gsettings-backend | gsettings-backend, fonts-noto-cjk, libvulkan1, xdg-desktop-portal, pkexec | policykit-1, zenity
 Suggests: libkf6config-bin | libkf5config-bin
 Description: RayKoi desktop proxy client
  Rust and GPUI desktop application with Xray, sing-box and a private Vulkan software renderer.
 """)
     (root / "DEBIAN").chmod(0o755)
     # Both control and data archives must be readable by Ubuntu 20.04's dpkg.
-    subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build",
-                    root, deb], check=True, stdout=sys.stderr)
+    desktop = root / "usr/share/applications/raykoi.desktop"
+    write(desktop, DESKTOP + DEB_ACTION)
+    try:
+        subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build",
+                        root, deb], check=True, stdout=sys.stderr)
+    finally:
+        # The same tree may also become an AppImage, which has no dpkg entry.
+        write(desktop, DESKTOP)
     (root / "DEBIAN/control").unlink()
     (root / "DEBIAN").rmdir()
 
@@ -210,6 +226,7 @@ Unicode true
 RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
 !include "x64.nsh"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RayKoi"
 !define MUI_ICON "payload/raykoi.ico"
@@ -231,13 +248,63 @@ VIAddVersionKey "LegalCopyright" "RayKoi contributors"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\raykoi.exe"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.DataPage un.ConfirmRemoval
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
 LangString CloseRayKoi ${LANG_SIMPCHINESE} "请先从系统托盘退出 RayKoi，等待代理停止后重试。"
 LangString CloseRayKoi ${LANG_ENGLISH} "Quit RayKoi from the system tray and wait for the proxy to stop, then retry."
+
+Var KeepData
+Var PurgeData
+LangString un.Title ${LANG_SIMPCHINESE} "卸载 RayKoi"
+LangString un.Title ${LANG_ENGLISH} "Uninstall RayKoi"
+LangString un.Subtitle ${LANG_SIMPCHINESE} "选择卸载后是否保留当前用户的本地数据。"
+LangString un.Subtitle ${LANG_ENGLISH} "Choose whether to keep your local data after uninstalling."
+LangString un.Location ${LANG_SIMPCHINESE} "将从以下位置卸载 RayKoi$\r$\n$INSTDIR"
+LangString un.Location ${LANG_ENGLISH} "RayKoi will be removed from$\r$\n$INSTDIR"
+LangString un.Keep ${LANG_SIMPCHINESE} "保留本地数据（节点、订阅、流量、配置等）"
+LangString un.Keep ${LANG_ENGLISH} "Keep local data (nodes, subscriptions, traffic history, settings, etc.)"
+LangString un.Warning ${LANG_SIMPCHINESE} "取消勾选将永久删除当前用户的 RayKoi 数据，其他安装版和便携版也会受影响。请先备份需要保留的内容。"
+LangString un.Warning ${LANG_ENGLISH} "Clearing this box permanently deletes your RayKoi data, including data shared with portable copies. Back up anything you need first."
+LangString un.Confirm ${LANG_SIMPCHINESE} "确定要卸载 RayKoi 并永久删除本地节点、订阅、流量记录和配置等数据吗？此操作无法撤销。"
+LangString un.Confirm ${LANG_ENGLISH} "Uninstall RayKoi and permanently delete your nodes, subscriptions, traffic history, settings and other local data? This cannot be undone."
+LangString un.Invalid ${LANG_SIMPCHINESE} "无法确认 RayKoi 的安装位置或程序文件，已停止卸载。"
+LangString un.Invalid ${LANG_ENGLISH} "Could not verify the RayKoi installation or executable. Uninstall stopped."
+LangString un.PurgeFailed ${LANG_SIMPCHINESE} "未能清除全部本地数据，已停止卸载并保留程序。请退出所有 RayKoi 实例，检查文件权限后重试。"
+LangString un.PurgeFailed ${LANG_ENGLISH} "Could not remove all local data. RayKoi remains installed. Quit all copies of RayKoi, check file permissions, then retry."
+
+Function un.DataPage
+  !insertmacro MUI_HEADER_TEXT "$(un.Title)" "$(un.Subtitle)"
+  nsDialogs::Create 1018
+  Pop $0
+  StrCmp $0 error failed
+  ${NSD_CreateLabel} 0 0 100% 38u "$(un.Location)"
+  Pop $0
+  ${NSD_CreateCheckBox} 0 46u 100% 20u "$(un.Keep)"
+  Pop $KeepData
+  StrCmp $KeepData error failed
+  ${NSD_Check} $KeepData
+  ${NSD_CreateLabel} 12u 70u -12u 48u "$(un.Warning)"
+  Pop $0
+  nsDialogs::Show
+  Return
+failed:
+  SetErrorLevel 1
+  Quit
+FunctionEnd
+
+Function un.ConfirmRemoval
+  StrCpy $PurgeData 0
+  ${NSD_GetState} $KeepData $0
+  StrCmp $0 ${BST_UNCHECKED} 0 keep
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$(un.Confirm)" /SD IDNO IDYES confirmed
+  Abort
+confirmed:
+  StrCpy $PurgeData 1
+keep:
+FunctionEnd
 
 Section "RayKoi"
   SetShellVarContext current
@@ -290,10 +357,35 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
-  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\RayKoi" 0 abort_uninstall
+  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\RayKoi" 0 invalid_location
   ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
-  StrCmp $0 "$INSTDIR" 0 abort_uninstall
-  ; Stop if the GUI is in use. Never delete profiles or sweep directories.
+  StrCmp $0 "$INSTDIR" 0 invalid_location
+  ReadRegStr $0 HKCU "${KEY}" "UninstallString"
+  StrCmp $0 '"$INSTDIR\Uninstall.exe"' 0 invalid_location
+  ; Reject missing files and redirected installation directories or executables.
+  System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\Programs") i.r0'
+  IntOp $0 $0 & 0x410
+  StrCmp $0 16 0 invalid_location
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+  IntOp $0 $0 & 0x410
+  StrCmp $0 16 0 invalid_location
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\raykoi.exe") i.r0'
+  IntOp $0 $0 & 0x410
+  StrCmp $0 0 0 invalid_location
+  ; Check for a running copy without modifying the executable needed for cleanup.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\raykoi.exe", i 0x40010000, i 0, p 0, i 3, i 0, p 0) p.r1'
+  StrCmp $1 -1 in_use
+  System::Call 'kernel32::CloseHandle(p r1)'
+  IfSilent remove_program
+  StrCmp $PurgeData 1 0 remove_program
+  ClearErrors
+  SetOutPath "$INSTDIR"
+  IfErrors purge_failed
+  ExecWait '"$INSTDIR\raykoi.exe" --purge-local-data' $1
+  IfErrors purge_failed
+  StrCmp $1 0 0 purge_failed
+  SetOutPath "$TEMP"
+remove_program:
   ClearErrors
   Delete "$INSTDIR\raykoi.exe"
   IfErrors in_use
@@ -315,8 +407,15 @@ skip_menu:
   DeleteRegKey HKCU "${KEY}"
   Goto done
 in_use:
-  MessageBox MB_ICONSTOP "Please quit RayKoi from the system tray and retry." /SD IDOK
+  MessageBox MB_ICONSTOP "$(CloseRayKoi)" /SD IDOK
+  Goto abort_uninstall
+invalid_location:
+  MessageBox MB_ICONSTOP "$(un.Invalid)" /SD IDOK
+  Goto abort_uninstall
+purge_failed:
+  MessageBox MB_ICONSTOP "$(un.PurgeFailed)" /SD IDOK
 abort_uninstall:
+  SetErrorLevel 1
   Abort
 done:
 SectionEnd
@@ -332,8 +431,10 @@ def main():
     args = parser.parse_args()
     if args.appimage and args.only in ("windows", "appimage"):
         parser.error("--appimage is for adding an AppImage to a DEB build")
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-alpha)?", args.version):
-        parser.error("expected a version such as 0.4.1 or 0.4.1-alpha")
+    number = r"(?:0|[1-9][0-9]*)"
+    version_pattern = rf"{number}\.{number}\.{number}(?:-(?:alpha|beta)(?:\.{number})?)?"
+    if not re.fullmatch(version_pattern, args.version):
+        parser.error("expected a version such as 0.4.1, 0.4.1-alpha or 0.4.1-beta.2")
     # Stage on a native Linux filesystem even if dist is a host bind mount.
     # Only copy finished artifacts back to the shared directory.
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=DIST) as stage:

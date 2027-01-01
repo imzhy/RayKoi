@@ -7,11 +7,22 @@ use tokio::sync::watch;
 
 const MAX_WORKERS: usize = 4;
 
-fn test_jobs(db: &Catalog, visible: &[usize], target: Option<Id>) -> Vec<(Id, String)> {
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    All,
+    Node(Id),
+    Group(Id),
+}
+
+fn test_jobs(db: &Catalog, visible: &[usize], target: Target) -> Vec<(Id, String)> {
     visible
         .iter()
         .map(|&i| &db.nodes[i])
-        .filter(|n| target.is_none_or(|id| n.id == id))
+        .filter(|n| match target {
+            Target::All => true,
+            Target::Node(id) => n.id == id,
+            Target::Group(id) => n.group() == id,
+        })
         .map(|n| (n.id, n.link.clone()))
         .collect()
 }
@@ -108,7 +119,7 @@ fn start_workers(
 }
 
 impl Dashboard {
-    pub(super) fn test(&mut self, target: Option<Id>, cx: &mut Context<Self>) {
+    pub(super) fn test(&mut self, target: Target, cx: &mut Context<Self>) {
         if self.extra.testing.is_some() {
             return;
         }
@@ -121,7 +132,7 @@ impl Dashboard {
             ));
             return;
         }
-        let jobs = test_jobs(&self.store.data, &self.extra.visible, target);
+        let jobs = test_jobs(&self.store.data, &self.extra.nodes.matches, target);
         if jobs.is_empty() {
             self.fail(tr(
                 "筛选结果中没有待测节点",
@@ -230,7 +241,7 @@ impl Dashboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, Kind, MAX_WORKERS, RunningTest, start_workers, test_jobs, watch};
+    use super::{Catalog, Kind, MAX_WORKERS, RunningTest, Target, start_workers, test_jobs, watch};
 
     #[test]
     fn network_tests_use_the_filtered_order_or_the_requested_row() {
@@ -242,15 +253,24 @@ mod tests {
         );
         let visible: Vec<_> = (1..14).rev().collect();
         let target = db.nodes[11].id;
-        let jobs = test_jobs(&db, &visible, None);
+        let jobs = test_jobs(&db, &visible, Target::All);
         assert_eq!(jobs.len(), 13);
         assert_eq!(jobs[0].0, db.nodes[13].id);
         assert_eq!(jobs[12].0, db.nodes[1].id);
         assert_eq!(
-            test_jobs(&db, &visible, Some(target)),
+            test_jobs(&db, &visible, Target::Node(target)),
             vec![jobs[2].clone()]
         );
-        assert!(test_jobs(&db, &[0], Some(target)).is_empty());
+        assert!(test_jobs(&db, &[0], Target::Node(target)).is_empty());
+        db.replace_feed("https://feed.example".into(), vec!["a".into(), "b".into()])
+            .unwrap();
+        let feed = db.feeds[0].id;
+        let group = test_jobs(&db, &[15, 0, 14], Target::Group(feed));
+        assert_eq!(
+            group,
+            [(db.nodes[15].id, "b".into()), (db.nodes[14].id, "a".into())]
+        );
+        assert_eq!(test_jobs(&db, &[14, 1], Target::Group(feed)), group[1..]);
     }
 
     #[test]
@@ -258,7 +278,7 @@ mod tests {
         let mut db = Catalog::default();
         db.manual(vec!["first".into(), "second".into(), "third".into()]);
         let (cancel, rx) = watch::channel(false);
-        let mut run = RunningTest::new(test_jobs(&db, &[0, 1, 2], None).into(), cancel);
+        let mut run = RunningTest::new(test_jobs(&db, &[0, 1, 2], Target::All).into(), cancel);
         let (a, b) = (db.nodes[0].id, db.nodes[1].id);
         run.advance(0, Some(Kind::Latency));
         run.advance(1, Some(Kind::Latency));

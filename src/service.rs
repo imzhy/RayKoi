@@ -44,7 +44,7 @@ pub enum Event {
 
 pub struct Service {
     requests: mpsc::Sender<Command>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<ProxyMode>>,
 }
 
 #[derive(Default)]
@@ -54,6 +54,24 @@ struct Session {
 }
 
 impl Session {
+    // Resolve any queued switch before taking the snapshot. The dashboard may
+    // still show a requested mode whose authorization or startup failed.
+    fn shutdown(&mut self) -> ProxyMode {
+        let mode = if self.engine.is_none() || self.check().is_err() {
+            ProxyMode::Local
+        } else if self.engine.as_ref().is_some_and(Managed::is_tunnel) {
+            ProxyMode::Tun
+        } else if self.proxy.is_some() {
+            ProxyMode::System
+        } else {
+            ProxyMode::Local
+        };
+        if let Err(error) = self.stop() {
+            eprintln!("RayKoi: {error:#}");
+        }
+        mode
+    }
+
     fn stop(&mut self) -> Result<(), anyhow::Error> {
         let result = self
             .proxy
@@ -213,7 +231,7 @@ impl Service {
                         break;
                     }
                 }
-                let _ = session.stop();
+                session.shutdown()
             })?;
         Ok((
             Self {
@@ -228,17 +246,16 @@ impl Service {
         self.requests.send(command).is_ok()
     }
 
-    pub fn shutdown(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.send(Command::Quit);
-            let _ = worker.join();
-        }
+    pub fn shutdown(&mut self) -> Option<ProxyMode> {
+        let worker = self.worker.take()?;
+        self.send(Command::Quit);
+        worker.join().ok()
     }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -247,6 +264,23 @@ mod tests {
     use super::*;
     use crate::engine::Core;
     use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn shutdown_returns_the_final_worker_mode_only_once() {
+        assert_eq!(Session::default().shutdown(), ProxyMode::Local);
+        for mode in [ProxyMode::Local, ProxyMode::System, ProxyMode::Tun] {
+            let (requests, inbox) = mpsc::channel();
+            let mut service = Service {
+                requests,
+                worker: Some(thread::spawn(move || {
+                    assert!(matches!(inbox.recv(), Ok(Command::Quit)));
+                    mode
+                })),
+            };
+            assert_eq!(service.shutdown(), Some(mode));
+            assert_eq!(service.shutdown(), None);
+        }
+    }
 
     #[test]
     #[ignore = "requires the bundled cores via XRAY_PATH and SING_BOX_PATH"]

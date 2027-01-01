@@ -1,9 +1,14 @@
 //! Only release metadata is fetched automatically. Package URLs are built
 //! from the fixed repository, a parsed version tag and a known artifact name.
+mod handoff;
+mod offline;
+mod portable;
 mod release;
+pub(crate) use handoff::apply_update;
+pub(crate) use offline::import_offline;
 pub(crate) use release::Release;
 
-use crate::{http_client, store};
+use crate::{catalog::UpdateChannel, http_client, store};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Response, StatusCode, redirect};
 use sha2::{Digest, Sha256};
@@ -17,8 +22,33 @@ use tempfile::NamedTempFile;
 use tokio::sync::oneshot;
 
 pub const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
-const LATEST: &str = "https://api.github.com/repos/imzhy/RayKoi/releases/latest";
+const API: &str = "https://api.github.com/repos/imzhy/RayKoi/releases";
 const USER_AGENT: &str = concat!("RayKoi/", env!("CARGO_PKG_VERSION"));
+
+pub fn preview_label() -> Option<&'static str> {
+    release::preview_label(env!("CARGO_PKG_VERSION_PRE"))
+}
+
+impl UpdateChannel {
+    pub fn effective(self) -> Self {
+        self.for_build(env!("CARGO_PKG_VERSION_PRE"))
+    }
+
+    fn for_build(self, pre: &str) -> Self {
+        if release::preview_label(pre).is_some() {
+            Self::Preview
+        } else {
+            self
+        }
+    }
+
+    fn endpoint(self, page: usize) -> String {
+        match self {
+            Self::Stable => format!("{API}/latest"),
+            Self::Preview => format!("{API}?per_page=100&page={page}"),
+        }
+    }
+}
 
 #[cfg(any(windows, test))]
 fn installed(exe: &Path, dir: &Path) -> bool {
@@ -29,6 +59,13 @@ fn installed(exe: &Path, dir: &Path) -> bool {
             (exe.canonicalize(), dir.join("raykoi.exe").canonicalize()),
             (Ok(current), Ok(expected)) if current == expected
         )
+}
+
+#[cfg(windows)]
+pub(crate) fn installed_copy(exe: &Path) -> bool {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join(r"Programs\RayKoi"))
+        .is_some_and(|dir| installed(exe, &dir))
 }
 
 #[cfg(target_os = "linux")]
@@ -46,13 +83,13 @@ fn suffix() -> Option<&'static str> {
     if !cfg!(target_arch = "x86_64") {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    suffix_for(&std::env::current_exe().ok()?)
+}
+
+fn suffix_for(exe: &Path) -> Option<&'static str> {
     #[cfg(windows)]
     {
-        let installed = std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join(r"Programs\RayKoi"))
-            .is_some_and(|dir| installed(&exe, &dir));
-        Some(if installed {
+        Some(if installed_copy(exe) {
             "windows-x64-setup.exe"
         } else {
             "windows-x64.zip"
@@ -60,7 +97,7 @@ fn suffix() -> Option<&'static str> {
     }
     #[cfg(target_os = "linux")]
     {
-        Some(if app_image(&exe).is_some() {
+        Some(if app_image(exe).is_some() {
             "linux-x64.AppImage"
         } else if exe == Path::new("/usr/lib/raykoi/raykoi") {
             "linux-x64.deb"
@@ -140,27 +177,51 @@ pub enum Check {
     New(Release),
 }
 
-pub fn check(port: Option<u16>) -> Result<Check> {
+pub fn check(port: Option<u16>, preference: UpdateChannel) -> Result<Check> {
     http_client::run(async {
-        let response = client(port, false)?
-            .get(LATEST)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(http_client::request_error)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(Check::Unpublished);
+        let channel = preference.effective();
+        let client = client(port, false)?;
+        let suffix = suffix();
+        let current = env!("CARGO_PKG_VERSION");
+        let mut newest: Option<Release> = None;
+        for page in 1..=10 {
+            let response = client
+                .get(channel.endpoint(page))
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+                .map_err(http_client::request_error)?;
+            if page == 1 && response.status() == StatusCode::NOT_FOUND {
+                return Ok(Check::Unpublished);
+            }
+            if channel.is_stable() {
+                let body = read_small(response, 1024 * 1024).await?;
+                newest = release::parse(&body, current, suffix)?;
+                break;
+            }
+            // Only use Link to detect another page. Never follow a supplied URL.
+            let more = response
+                .headers()
+                .get_all(reqwest::header::LINK)
+                .iter()
+                .any(|link| link.to_str().is_ok_and(|s| s.contains("rel=\"next\"")));
+            let body = read_small(response, 8 * 1024 * 1024).await?;
+            if let Some(candidate) = release::parse_list(&body, current, suffix)?
+                && newest
+                    .as_ref()
+                    .is_none_or(|r| candidate.version.cmp_precedence(&r.version).is_gt())
+            {
+                newest = Some(candidate);
+            }
+            if !more {
+                break;
+            }
         }
-        let body = read_small(response, 1024 * 1024).await?;
-        Ok(
-            match release::parse(&body, env!("CARGO_PKG_VERSION"), suffix())? {
-                Some(release) => Check::New(release),
-                None => Check::Current,
-            },
-        )
+        Ok(newest.map_or(Check::Current, Check::New))
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Verified {
     pub path: PathBuf,
     digest: [u8; 32],
@@ -180,7 +241,7 @@ async fn save(
     let mut percent = 0;
     while let Some(chunk) = response.chunk().await.map_err(http_client::request_error)? {
         received += chunk.len() as u64;
-        ensure!(received <= size, "更新包过大");
+        ensure!(received <= size, "安装包过大");
         hash.update(&chunk);
         file.write_all(&chunk)?;
         let next = (received * 100 / size) as u8;
@@ -189,11 +250,11 @@ async fn save(
             progress(percent);
         }
     }
-    ensure!(received == size, "更新包不完整");
+    ensure!(received == size, "安装包不完整");
     let digest: [u8; 32] = hash.finalize().into();
-    ensure!(digest == expected, "更新包 SHA-256 校验失败");
+    ensure!(digest == expected, "安装包 SHA-256 校验失败");
     file.as_file().sync_all()?;
-    file.persist(&path).context("无法保存更新包")?;
+    file.persist(&path).context("无法保存安装包")?;
     Ok(Verified { path, digest })
 }
 
@@ -204,7 +265,7 @@ pub fn download(
     cancel: oneshot::Receiver<()>,
 ) -> Result<Option<Verified>> {
     let fetch = async {
-        let package = release.package.as_ref().context("缺少适用的更新包")?;
+        let package = release.package.as_ref().context("缺少适用的安装包")?;
         let client = client(port, true)?;
         let get = |name: &str| {
             client
@@ -213,7 +274,7 @@ pub fn download(
         };
         let digest = if let Some(manifest) = &package.manifest {
             let response = get(manifest).await.map_err(http_client::request_error)?;
-            let bytes = read_small(response, 64 * 1024).await?;
+            let bytes = read_small(response, release::MANIFEST_LIMIT).await?;
             let hash = release::checksum(&bytes, &package.name)?;
             ensure!(
                 package.digest.is_none_or(|d| d == hash),
@@ -221,7 +282,7 @@ pub fn download(
             );
             hash
         } else {
-            package.digest.context("更新包缺少 SHA-256")?
+            package.digest.context("安装包缺少 SHA-256")?
         };
         let dir = store::directory()?.join("updates");
         fs::create_dir_all(&dir)?;
@@ -246,91 +307,60 @@ pub fn download(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Install,
-    ReplaceImage,
-    Extract,
-}
-
-// xdg-open can either delegate to the desktop immediately or wait for a GUI
-// to close. Catch an immediate rejection without waiting for that GUI to exit.
-#[cfg(target_os = "linux")]
-fn open(path: &Path) -> Result<()> {
-    let mut child = Command::new("xdg-open").arg(path).spawn()?;
-    for _ in 0..20 {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "无法打开文件，请检查系统默认应用");
+fn copy_and_hash(path: &Path, mut dest: impl Write) -> Result<(fs::File, [u8; 32])> {
+    use std::io::Read;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && (1..=release::PACKAGE_LIMIT).contains(&meta.len()),
+        "安装包已更改，请重新下载"
+    );
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = options.open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        total += n as u64;
+        ensure!(total <= meta.len(), "安装包大小已更改");
+        hash.update(&buf[..n]);
+        dest.write_all(&buf[..n])?;
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn open(path: &Path) -> Result<()> {
-    Command::new(crate::engine::windows_directory()?.join("explorer.exe"))
-        .arg(path)
-        .spawn()?;
-    Ok(())
+    let digest: [u8; 32] = hash.finalize().into();
+    ensure!(total == meta.len(), "安装包大小已更改");
+    Ok((file, digest))
 }
 
 impl Verified {
-    pub fn action(&self) -> Action {
-        match self.path.extension().and_then(|e| e.to_str()) {
-            Some("exe" | "deb") => Action::Install,
-            Some("AppImage") => Action::ReplaceImage,
-            _ => Action::Extract,
-        }
-    }
-
-    // The download can sit on disk while the user decides when to quit.
-    // Recheck the file before handing it off, without blocking the UI.
-    fn verify(&self, mut dest: impl Write) -> Result<fs::File> {
-        use std::io::Read;
-        let meta = self.path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= 256 * 1024 * 1024,
-            "更新包已更改，请重新下载"
-        );
-        let mut options = fs::File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-            options.share_mode(FILE_SHARE_READ);
-        }
-        let mut file = options.open(&self.path)?;
-        let mut hash = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-            dest.write_all(&buf[..n])?;
-        }
-        let digest: [u8; 32] = hash.finalize().into();
-        ensure!(digest == self.digest, "更新包已更改，请重新下载");
+    // A package can sit on disk while the user decides when to upgrade.
+    fn verify(&self, dest: impl Write) -> Result<fs::File> {
+        let (file, digest) = copy_and_hash(&self.path, dest)?;
+        ensure!(digest == self.digest, "安装包已更改，请重新下载");
         Ok(file)
     }
 
-    // Portable packages contain a whole versioned directory. Never merge
-    // files into a running copy or overwrite a user's existing directory.
-    fn unpack(&self, parent: &Path) -> Result<PathBuf> {
+    // Only unpack into a fresh directory on the installation filesystem.
+    fn unpack(&self, parent: &Path) -> Result<tempfile::TempDir> {
         let _guard = self.verify(std::io::sink())?;
         let name = self
             .path
             .file_name()
             .and_then(|s| s.to_str())
-            .context("更新包名称无效")?;
+            .context("安装包名称无效")?;
         let base = name
             .strip_suffix(".zip")
             .or_else(|| name.strip_suffix(".tar.gz"))
-            .context("更新包格式无效")?;
+            .context("安装包格式无效")?;
         let dir = tempfile::Builder::new()
             .prefix(&format!("{base}-"))
             .tempdir_in(parent)?;
@@ -354,14 +384,14 @@ impl Verified {
             .arg("--strip-components=1")
             .arg(format!("{base}/"))
             .status()?;
-        ensure!(status.success(), "无法解压更新包");
+        ensure!(status.success(), "无法解压安装包");
         for name in ["raykoi", "xray", "sing-box"] {
             let file = dir
                 .path()
                 .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            ensure!(file.symlink_metadata()?.is_file(), "更新包内容不完整");
+            ensure!(file.symlink_metadata()?.is_file(), "安装包内容不完整");
         }
-        Ok(dir.keep())
+        Ok(dir)
     }
 
     #[cfg(target_os = "linux")]
@@ -378,11 +408,13 @@ impl Verified {
         );
         // Do not assume that the user kept the original filename.
         let check_header = |path: &Path| -> Result<()> {
-            let mut header = [0; 11];
+            let mut header = [0; 20];
             fs::File::open(path)?.read_exact(&mut header)?;
             ensure!(
-                header.starts_with(b"\x7fELF") && &header[8..] == b"AI\x02",
-                "不是有效的 AppImage"
+                header.starts_with(b"\x7fELF\x02\x01")
+                    && &header[8..11] == b"AI\x02"
+                    && u16::from_le_bytes([header[18], header[19]]) == 62,
+                "不是有效的 x86-64 AppImage"
             );
             Ok(())
         };
@@ -402,43 +434,26 @@ impl Verified {
         staged.persist(image)?;
         Ok(())
     }
-
-    pub fn install(&self) -> Result<()> {
-        match self.action() {
-            Action::Install => {
-                let _guard = self.verify(std::io::sink())?;
-                #[cfg(windows)]
-                Command::new(&self.path)
-                    .current_dir(self.path.parent().unwrap())
-                    .spawn()?;
-                #[cfg(target_os = "linux")]
-                open(&self.path)?;
-            }
-            #[cfg(target_os = "linux")]
-            Action::ReplaceImage => {
-                let image = app_image(&std::env::current_exe()?).context("找不到 AppImage")?;
-                self.replace_image(&image)?;
-            }
-            #[cfg(windows)]
-            Action::ReplaceImage => anyhow::bail!("不适用的更新包"),
-            Action::Extract => {
-                let exe = std::env::current_exe()?;
-                let parent = exe
-                    .parent()
-                    .and_then(Path::parent)
-                    .context("无法确定便携版所在目录")?;
-                let extracted = self.unpack(parent)?;
-                open(&extracted)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn builds_choose_the_expected_release_feed() {
+        use UpdateChannel::*;
+        for pre in ["alpha", "beta", "alpha.2", "beta.3"] {
+            assert_eq!(Stable.for_build(pre), Preview);
+            assert_eq!(Preview.for_build(pre), Preview);
+        }
+        assert_eq!(Stable.for_build("").endpoint(1), format!("{API}/latest"));
+        assert_eq!(
+            Preview.for_build("").endpoint(2),
+            format!("{API}?per_page=100&page=2")
+        );
+    }
 
     #[test]
     fn only_the_installed_executable_uses_setup() -> Result<()> {
@@ -463,8 +478,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("custom-name");
         let path = dir.path().join("update.AppImage");
-        let old = b"\x7fELF\x02\x01\x01\x00AI\x02old";
-        let new = b"\x7fELF\x02\x01\x01\x00AI\x02new";
+        let old = b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0\0\x03\0\x3e\0old";
+        let new = b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0\0\x03\0\x3e\0new";
         fs::write(&image, old)?;
         fs::set_permissions(&image, fs::Permissions::from_mode(0o750))?;
         fs::write(&path, b"invalid")?;
@@ -521,7 +536,7 @@ mod tests {
         let file = package(&["raykoi", "xray", "sing-box"])?;
         fs::write(old.join(&app), b"keep")?;
         let next = file.unpack(root.path())?;
-        assert_eq!(fs::read(next.join(&app))?, b"fixture");
+        assert_eq!(fs::read(next.path().join(&app))?, b"fixture");
         assert_eq!(fs::read(old.join(&app))?, b"keep");
         Ok(())
     }

@@ -1,8 +1,11 @@
-//! Single-writer, atomic per-user storage. The CLI never opens this directory.
+//! Single-writer, atomic per-user storage.
+mod migrations;
+mod purge;
 mod settings;
+pub(crate) use purge::uninstall;
 pub use settings::SettingsConflict;
 
-use crate::catalog::Catalog;
+use crate::{catalog::Catalog, service::ProxyMode};
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -92,41 +95,57 @@ impl Store {
         #[cfg(windows)]
         fs::create_dir_all(dir)?;
         let guard = lock(&dir.join("instance.lock"))?;
-        let file = dir.join("profiles.v1");
-        let data = match File::open(&file) {
-            Ok(input) => {
-                let mut bytes = Vec::new();
-                input.take(LIMIT + 1).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 <= LIMIT, "配置文件过大");
-                #[cfg(windows)]
-                let bytes = protect(bytes, false)?;
-                let db: Catalog = serde_json::from_slice(&bytes).map_err(|_| {
-                    anyhow::anyhow!("节点数据无法读取，请备份并检查 profiles.v1，原文件已保留")
-                })?;
-                db.verify().context("本地节点记录无效，原文件已保留")?;
-                db
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Catalog::default(),
-            Err(e) => return Err(e).context("无法读取节点数据"),
-        };
-        let mut store = Self {
+        let (data, settings_bytes) = migrations::open(dir)?;
+        Ok(Self {
             _lock: InstanceLock(guard),
-            file,
-            settings_bytes: Vec::new(),
+            file: dir.join("profiles.v1"),
+            settings_bytes,
             data,
+        })
+    }
+
+    // Only a clean exit writes this one-shot record. It must not depend on
+    // settings.json being unchanged, or ever replace a proxy recovery backup.
+    pub fn save_proxy_mode(&self, mode: ProxyMode) -> Result<()> {
+        let path = self.file.with_file_name("proxy-resume");
+        let bytes: &[u8] = match mode {
+            ProxyMode::Local => {
+                return match fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                };
+            }
+            ProxyMode::System => b"system",
+            ProxyMode::Tun => b"tun",
         };
-        store.init_settings()?;
-        Ok(store)
+        stage(&path, bytes)?.persist(path)?;
+        Ok(())
+    }
+
+    pub fn take_proxy_mode(&self, system_supported: bool) -> Result<ProxyMode> {
+        let path = self.file.with_file_name("proxy-resume");
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProxyMode::Local),
+            other => other?,
+        };
+        let mut bytes = Vec::new();
+        if meta.is_file() && meta.len() <= 6 {
+            File::open(&path)?.take(7).read_to_end(&mut bytes)?;
+        }
+        // Consume before startup, so a crash or rejected TUN authorization
+        // does not repeat the request on the next launch.
+        fs::remove_file(path)?;
+        Ok(match bytes.as_slice() {
+            b"system" if system_supported => ProxyMode::System,
+            b"tun" => ProxyMode::Tun,
+            _ => ProxyMode::Local,
+        })
     }
 
     /// Publish in-memory changes only after committing the complete replacement.
     pub fn commit(&mut self, next: Catalog) -> Result<()> {
         next.verify()?;
-        let bytes = serde_json::to_vec(&next)?;
-        ensure!(bytes.len() as u64 <= LIMIT, "节点数据超过 24 MiB");
-        #[cfg(windows)]
-        let bytes = protect(bytes, true)?;
-        ensure!(bytes.len() as u64 <= LIMIT, "节点数据超过 24 MiB");
+        let bytes = migrations::profile_bytes(serde_json::to_vec(&next)?, true)?;
         let staged = stage(&self.file, &bytes)?;
         let settings = self.save_settings(&next)?;
         if let Err(error) = staged.persist(&self.file) {
@@ -197,6 +216,33 @@ pub(crate) fn protect(mut bytes: Vec<u8>, save: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_exit_resumes_once_without_rewriting_preferences() -> Result<()> {
+        use ProxyMode::*;
+        let dir = tempfile::tempdir()?;
+        let settings = dir.path().join("settings.json");
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.take_proxy_mode(true)?, Local);
+        fs::write(&settings, r#"{"theme":"light"}"#)?;
+        store.save_proxy_mode(System)?;
+        assert_eq!(fs::read_to_string(&settings)?, r#"{"theme":"light"}"#);
+        drop(store);
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.take_proxy_mode(true)?, System);
+        assert_eq!(store.take_proxy_mode(true)?, Local);
+        store.save_proxy_mode(Tun)?;
+        assert_eq!(store.take_proxy_mode(false)?, Tun);
+        assert_eq!(store.take_proxy_mode(true)?, Local);
+        store.save_proxy_mode(System)?;
+        assert_eq!(store.take_proxy_mode(false)?, Local);
+        store.save_proxy_mode(Tun)?;
+        store.save_proxy_mode(Local)?;
+        assert_eq!(store.take_proxy_mode(true)?, Local);
+        fs::write(dir.path().join("proxy-resume"), b"tun-bad")?;
+        assert_eq!(store.take_proxy_mode(true)?, Local);
+        Ok(())
+    }
 
     #[test]
     fn persists_and_rejects_invalid_changes() -> Result<()> {

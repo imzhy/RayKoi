@@ -17,6 +17,8 @@
 # RayKoi 本地配置、备份和运行状态
 *.raykoi
 profiles.v1
+schema-history.json
+schema-pending.json
 traffic.v1.json
 traffic.v2.json
 traffic.v3/
@@ -24,6 +26,7 @@ system-proxy.json
 system-proxy-kde.json
 instance.lock
 proxy.lock
+proxy-resume
 
 # 本地环境和 Python 工具缓存
 .env
